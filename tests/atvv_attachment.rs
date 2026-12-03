@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, io};
 
-use atvv_bridge::{
+use remote_input::{
     AttachmentError, AttachmentMonitor, AtvvChange, AtvvCodec, AtvvEvent, AtvvGatt,
     AtvvInteractionModel, AtvvProfile, AtvvVersion, BluezSnapshot, ControlNotification, Device,
     GattCharacteristic, GattService, ProfileError, attach_online_remote, get_caps_request,
@@ -37,7 +37,12 @@ impl AtvvGatt for ControlledGatt {
         Ok(())
     }
 
-    fn watch_connection(&mut self, device_path: &str) -> io::Result<()> {
+    fn watch_connection(
+        &mut self,
+        device_path: &str,
+        _control_path: &str,
+        _audio_path: &str,
+    ) -> io::Result<()> {
         self.operations
             .push(GattOperation::WatchConnection(device_path.into()));
         Ok(())
@@ -78,7 +83,12 @@ impl AtvvGatt for VanishingGatt {
         })
     }
 
-    fn watch_connection(&mut self, device_path: &str) -> io::Result<()> {
+    fn watch_connection(
+        &mut self,
+        device_path: &str,
+        _control_path: &str,
+        _audio_path: &str,
+    ) -> io::Result<()> {
         self.operations
             .push(GattOperation::WatchConnection(device_path.into()));
         Ok(())
@@ -403,7 +413,7 @@ fn removed_gatt_objects_return_to_waiting_before_reattachment() {
     let first = ready_snapshot();
     let rebuilt = rebuilt_ready_snapshot();
     let mut gatt = ControlledGatt {
-        snapshots: VecDeque::from([first.clone(), first, BluezSnapshot::default(), rebuilt]),
+        snapshots: VecDeque::from([first, BluezSnapshot::default(), rebuilt]),
         changes: VecDeque::from([AtvvChange::TopologyChanged]),
         capabilities: vec![0x0B, 0x01, 0x00, 0x02, 0x03, 0x00, 0x78, 0x00, 0x00],
         operations: Vec::new(),
@@ -438,7 +448,7 @@ fn removed_gatt_objects_return_to_waiting_before_reattachment() {
 fn reconnect_with_stable_gatt_paths_still_forces_renegotiation() {
     let ready = ready_snapshot();
     let mut gatt = ControlledGatt {
-        snapshots: VecDeque::from([ready.clone(), ready.clone(), ready]),
+        snapshots: VecDeque::from([ready.clone(), ready]),
         changes: VecDeque::from([AtvvChange::ConnectionChanged]),
         capabilities: vec![0x0B, 0x01, 0x00, 0x02, 0x03, 0x00, 0x78, 0x00, 0x00],
         operations: Vec::new(),
@@ -470,7 +480,7 @@ fn reconnect_with_stable_gatt_paths_still_forces_renegotiation() {
 fn attached_monitor_forwards_control_and_audio_notifications() {
     let ready = ready_snapshot();
     let mut gatt = ControlledGatt {
-        snapshots: VecDeque::from([ready.clone(), ready.clone(), ready]),
+        snapshots: VecDeque::from([ready]),
         changes: VecDeque::from([
             AtvvChange::ControlNotification(ControlNotification {
                 received_at: std::time::SystemTime::UNIX_EPOCH,

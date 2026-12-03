@@ -1,11 +1,6 @@
-# 小米蓝牙遥控器 2 Pro 适配顺(mi-remote-control-for-linux) 
+# Remote Input
 
-实现一个 Linux 用户态 Rust 桥接程序，使支持 ATVV 私有 BLE 语音协议的遥控器能够作为 `voxtype` 的语音输入设备。
-
-## references
-[voxtype](https://github.com/peteonrails/voxtype)
-[ATVV → Voxtype Rust 实现参考](@docs/atvv-voxtype-rust-spec.md)
-[ATVVoice 参考](https://github.com/b0o/ATVVoice)
+Linux 用户态 Rust 程序。通过 ATVV 采集蓝牙遥控器语音，使用阿里云识别并通过 Fcitx 5 输入文字。HID 按键使用 Linux hwdb 映射。
 
 ## Agent skills
 

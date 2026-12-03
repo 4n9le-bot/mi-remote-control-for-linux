@@ -1,4 +1,4 @@
-use atvv_bridge::ImaAdpcmDecoder;
+use remote_input::ImaAdpcmDecoder;
 
 #[test]
 fn standard_ima_nibbles_decode_high_first_from_zero_state() {

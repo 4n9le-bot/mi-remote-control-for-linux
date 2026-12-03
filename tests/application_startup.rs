@@ -1,44 +1,31 @@
 use std::{
     collections::VecDeque,
     io,
-    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
-use atvv_bridge::{
-    Application, AtvvEvent, AtvvTransport, AudioNotificationIssue, Clock, Command, CommandOutput,
-    ConfigSelection, ControlNotification, ControlNotificationIssue, IntegrationStage,
-    OperationalEvent, OperationalEvents, ProcessExecutor, Storage, WavHandoffOutcome,
+use remote_input::{
+    Application, AtvvEvent, AtvvTransport, AudioNotificationIssue, Clock, ControlNotification,
+    ControlNotificationIssue, IntegrationStage, OperationalEvent, OperationalEvents,
+    TranscriptOutput, TranscriptionOutcome,
 };
 
 #[derive(Default)]
 struct ControlledBoundaries {
-    config: Option<String>,
-    prepared_wav_dir: Option<String>,
-    prepare_error: Option<io::ErrorKind>,
-    create_error: Option<io::ErrorKind>,
-    remove_error: Option<io::ErrorKind>,
     atvv_events: VecDeque<AtvvEvent>,
-    process_results: VecDeque<io::Result<CommandOutput>>,
-    commands: Vec<Command>,
     events: Vec<OperationalEvent>,
-    wav: Option<(PathBuf, Vec<u8>)>,
-    created_wavs: Vec<(PathBuf, Vec<u8>)>,
-    removed_files: Vec<PathBuf>,
     now: Duration,
     observed_deadlines: Vec<Option<SystemTime>>,
     timeout_after_events: Option<usize>,
-    process_durations: VecDeque<Duration>,
-    wav_creation_duration: Duration,
     transport_failures: VecDeque<io::Error>,
     recovery_waits: Vec<SystemTime>,
-    battery_results: VecDeque<io::Result<Option<atvv_bridge::BatteryPercentage>>>,
-    battery_reads: Vec<String>,
     scripted_transport: VecDeque<io::Result<AtvvEvent>>,
-    online_results: VecDeque<Result<Option<String>, String>>,
-    online_calls: Vec<atvv_bridge::transcription::TranscriptionSettings>,
-    live_provider: Option<atvv_bridge::transcription::Provider>,
-    change_provider_on_audio: Option<atvv_bridge::transcription::Provider>,
+    transcriptions: Vec<Vec<u8>>,
+    transcripts: VecDeque<Result<String, String>>,
+    transcription_duration: Duration,
+    commits: Vec<String>,
+    commit_error: Option<io::Error>,
+    commit_duration: Duration,
     cancel_after_transcription: bool,
     cancelled: bool,
 }
@@ -68,12 +55,7 @@ impl AtvvTransport for ControlledBoundaries {
         let event = self
             .atvv_events
             .pop_front()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "script exhausted"))?;
-        if matches!(event, AtvvEvent::AudioNotification(_)) {
-            if let Some(provider) = self.change_provider_on_audio.take() {
-                self.live_provider = Some(provider);
-            }
-        }
+            .expect("transport script exhausted");
         if let AtvvEvent::ControlNotification(notification) = &event {
             self.now = self.now.max(
                 notification
@@ -84,83 +66,24 @@ impl AtvvTransport for ControlledBoundaries {
         }
         Ok(Some(event))
     }
-
-    fn read_battery_percentage(
-        &mut self,
-        address: &str,
-    ) -> io::Result<Option<atvv_bridge::BatteryPercentage>> {
-        self.battery_reads.push(address.into());
-        self.battery_results.pop_front().unwrap_or(Ok(None))
-    }
 }
 
-impl ProcessExecutor for ControlledBoundaries {
-    fn capture_transcription_settings(
-        &mut self,
-        configured: &atvv_bridge::transcription::TranscriptionSettings,
-    ) -> atvv_bridge::transcription::TranscriptionSettings {
-        atvv_bridge::transcription::TranscriptionSettings {
-            provider: self.live_provider.unwrap_or(configured.provider),
-            ..configured.clone()
-        }
-    }
-    fn transcribe_online(
-        &mut self,
-        settings: &atvv_bridge::transcription::TranscriptionSettings,
-        _: &[u8],
-    ) -> Result<Option<String>, String> {
-        self.online_calls.push(settings.clone());
+impl TranscriptOutput for ControlledBoundaries {
+    fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
+        self.transcriptions.push(wav.to_vec());
+        self.now += std::mem::take(&mut self.transcription_duration);
         self.cancelled = self.cancel_after_transcription;
-        self.online_results
-            .pop_front()
-            .unwrap_or(Err("在线识别失败".into()))
+        self.transcripts.pop_front().unwrap_or(Ok(String::new()))
     }
+
+    fn commit_text(&mut self, text: &str) -> io::Result<()> {
+        self.commits.push(text.into());
+        self.now += std::mem::take(&mut self.commit_duration);
+        self.commit_error.take().map_or(Ok(()), Err)
+    }
+
     fn cancellation_requested(&self) -> bool {
         self.cancelled
-    }
-    fn execute(&mut self, command: &Command) -> io::Result<CommandOutput> {
-        self.commands.push(command.clone());
-        self.now += self.process_durations.pop_front().unwrap_or_default();
-        self.process_results
-            .pop_front()
-            .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::NotFound, "not scripted")))
-    }
-}
-
-impl Storage for ControlledBoundaries {
-    fn read_optional_config(&mut self, _path: &Path) -> io::Result<Option<String>> {
-        Ok(self.config.clone())
-    }
-
-    fn prepare_wav_dir(&mut self, path: &Path) -> io::Result<()> {
-        if let Some(kind) = self.prepare_error {
-            return Err(io::Error::new(kind, "controlled storage failure"));
-        }
-        self.prepared_wav_dir = Some(path.display().to_string());
-        Ok(())
-    }
-
-    fn create_private_wav(&mut self, _directory: &Path, contents: &[u8]) -> io::Result<PathBuf> {
-        if let Some(kind) = self.create_error {
-            return Err(io::Error::new(kind, "controlled WAV creation failure"));
-        }
-        self.now += self.wav_creation_duration;
-        self.wav_creation_duration = Duration::ZERO;
-        let path = PathBuf::from(format!(
-            "/tmp/atvv-bridge/capture-test-{}.wav",
-            self.created_wavs.len()
-        ));
-        self.wav = Some((path.clone(), contents.to_vec()));
-        self.created_wavs.push((path.clone(), contents.to_vec()));
-        Ok(path)
-    }
-
-    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
-        if let Some(kind) = self.remove_error {
-            return Err(io::Error::new(kind, "controlled WAV cleanup failure"));
-        }
-        self.removed_files.push(path.to_owned());
-        Ok(())
     }
 }
 
@@ -185,186 +108,20 @@ impl OperationalEvents for ControlledBoundaries {
 }
 
 #[test]
-fn missing_configuration_starts_with_safe_defaults() {
-    let mut boundaries = ControlledBoundaries::default();
-
-    let running = Application::start(
-        ConfigSelection::DefaultPath("/home/test/.config/atvv-bridge/config.toml".into()),
-        &mut boundaries,
-    )
-    .expect("missing optional configuration should start the daemon");
-
-    assert_eq!(running.config().max_duration_secs, 60);
-    assert_eq!(running.config().wav_dir, Path::new("/tmp/atvv-bridge"));
-    assert!(!running.config().keep_wav);
-    assert_eq!(
-        boundaries.prepared_wav_dir.as_deref(),
-        Some("/tmp/atvv-bridge")
-    );
-    assert_eq!(
-        boundaries.events,
-        vec![OperationalEvent::DaemonStarted {
-            at: SystemTime::UNIX_EPOCH,
-            max_duration_secs: 60,
-            wav_dir: "/tmp/atvv-bridge".into(),
-            keep_wav: false,
-        }]
-    );
-}
-
-#[test]
-fn valid_configuration_overrides_each_default() {
-    let mut boundaries = ControlledBoundaries {
-        config: Some(
-            "max_duration_secs = 15\nwav_dir = '/var/tmp/voice'\nkeep_wav = true\n".into(),
-        ),
-        ..Default::default()
-    };
-
-    let running = Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .expect("valid configuration should start the daemon");
-
-    assert_eq!(running.config().max_duration_secs, 15);
-    assert_eq!(running.config().wav_dir, Path::new("/var/tmp/voice"));
-    assert!(running.config().keep_wav);
-}
-
-#[test]
-fn zero_duration_is_rejected_before_startup_side_effects() {
-    let mut boundaries = ControlledBoundaries {
-        config: Some("max_duration_secs = 0\n".into()),
-        ..Default::default()
-    };
-
-    let error = Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .err()
-    .expect("zero duration must be rejected");
-
-    assert_eq!(
-        error.to_string(),
-        "max_duration_secs must be between 1 and 3600 seconds, got 0"
-    );
-    assert_eq!(boundaries.prepared_wav_dir, None);
-    assert!(boundaries.commands.is_empty());
-    assert!(boundaries.events.is_empty());
-}
-
-#[test]
-fn excessive_duration_is_rejected() {
-    let mut boundaries = ControlledBoundaries {
-        config: Some("max_duration_secs = 3601\n".into()),
-        ..Default::default()
-    };
-
-    let error = Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .err()
-    .expect("unsafe duration must be rejected");
-
-    assert_eq!(
-        error.to_string(),
-        "max_duration_secs must be between 1 and 3600 seconds, got 3601"
-    );
-}
-
-#[test]
-fn unknown_configuration_field_is_rejected() {
-    let mut boundaries = ControlledBoundaries {
-        config: Some("keep_audio = true\n".into()),
-        ..Default::default()
-    };
-
-    let error = Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .err()
-    .expect("unknown fields must be rejected");
-
-    let message = error.to_string();
-    assert!(message.contains("invalid configuration in /etc/atvv-bridge.toml"));
-    assert!(message.contains("unknown field `keep_audio`"));
-}
-
-#[test]
-fn invalid_configuration_type_is_rejected() {
-    let mut boundaries = ControlledBoundaries {
-        config: Some("keep_wav = 'yes'\n".into()),
-        ..Default::default()
-    };
-
-    let error = Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .err()
-    .expect("invalid field types must be rejected");
-
-    let message = error.to_string();
-    assert!(message.contains("invalid configuration in /etc/atvv-bridge.toml"));
-    assert!(message.contains("keep_wav"));
-    assert!(message.contains("boolean"));
-}
-
-#[test]
-fn missing_explicit_configuration_is_an_error() {
-    let mut boundaries = ControlledBoundaries::default();
-
-    let error = Application::start(
-        ConfigSelection::Explicit("/missing/config.toml".into()),
-        &mut boundaries,
-    )
-    .err()
-    .expect("an explicitly selected file is required");
-
-    assert_eq!(
-        error.to_string(),
-        "configuration file does not exist: /missing/config.toml"
-    );
-}
-
-#[test]
-fn unusable_wav_directory_prevents_daemon_start() {
-    let mut boundaries = ControlledBoundaries {
-        prepare_error: Some(io::ErrorKind::PermissionDenied),
-        ..Default::default()
-    };
-
-    let error = Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .err()
-        .expect("an unusable WAV directory must fail startup");
-
-    assert_eq!(
-        error.to_string(),
-        "WAV directory /tmp/atvv-bridge is unusable: controlled storage failure"
-    );
-    assert!(boundaries.events.is_empty());
-}
-
-#[test]
 fn scripted_atvv_transport_drives_observable_daemon_behavior() {
     let mut boundaries = ControlledBoundaries {
         atvv_events: VecDeque::from([
             AtvvEvent::WaitingForRemote,
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             AtvvEvent::Stopped,
         ]),
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("scripted transport should stop cleanly");
 
@@ -377,7 +134,7 @@ fn scripted_atvv_transport_drives_observable_daemon_behavior() {
             OperationalEvent::RemoteReady {
                 at: SystemTime::UNIX_EPOCH,
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             OperationalEvent::DaemonStopped {
                 at: SystemTime::UNIX_EPOCH,
@@ -401,8 +158,7 @@ fn retryable_transport_failures_follow_the_recovery_schedule() {
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("retryable failures should recover automatically");
 
@@ -464,7 +220,7 @@ fn repeated_attachment_failures_back_off_until_the_profile_is_ready() {
             failure(),
             Ok(AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             }),
             failure(),
             Ok(AtvvEvent::Stopped),
@@ -472,8 +228,7 @@ fn repeated_attachment_failures_back_off_until_the_profile_is_ready() {
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("a later failure should remain retryable");
 
@@ -507,15 +262,14 @@ fn proven_unsupported_profile_stops_recovery() {
             },
             AtvvEvent::UnsupportedProfile {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                reason: atvv_bridge::ProfileError::UnsupportedCodec,
+                reason: remote_input::ProfileError::UnsupportedCodec,
             },
             AtvvEvent::Stopped,
         ]),
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("unsupported profile status should remain observable");
 
@@ -526,490 +280,9 @@ fn proven_unsupported_profile_stops_recovery() {
             .contains(&OperationalEvent::AtvvProfileUnsupported {
                 at: SystemTime::UNIX_EPOCH,
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                reason: atvv_bridge::ProfileError::UnsupportedCodec,
+                reason: remote_input::ProfileError::UnsupportedCodec,
             })
     );
-}
-
-#[test]
-fn battery_is_read_after_connection_and_hourly_while_connected() {
-    let mut boundaries = ControlledBoundaries {
-        atvv_events: VecDeque::from([
-            AtvvEvent::RemoteConnected {
-                address: "AA:BB:CC:DD:EE:FF".into(),
-            },
-            AtvvEvent::Stopped,
-        ]),
-        battery_results: VecDeque::from([
-            Ok(atvv_bridge::BatteryPercentage::new(87)),
-            Ok(atvv_bridge::BatteryPercentage::new(74)),
-        ]),
-        timeout_after_events: Some(0),
-        ..Default::default()
-    };
-
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
-        .run()
-        .expect("battery refresh should not interrupt the bridge");
-
-    assert_eq!(
-        boundaries.battery_reads,
-        ["AA:BB:CC:DD:EE:FF", "AA:BB:CC:DD:EE:FF"]
-    );
-    assert!(
-        boundaries
-            .events
-            .contains(&OperationalEvent::BatteryUpdated {
-                at: SystemTime::UNIX_EPOCH,
-                percentage: atvv_bridge::BatteryPercentage::new(87),
-            })
-    );
-    assert!(
-        boundaries
-            .events
-            .contains(&OperationalEvent::BatteryUpdated {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(60 * 60),
-                percentage: atvv_bridge::BatteryPercentage::new(74),
-            })
-    );
-}
-
-#[test]
-fn waiting_for_an_atvv_remote_never_reads_battery() {
-    let mut boundaries = ControlledBoundaries {
-        atvv_events: VecDeque::from([AtvvEvent::WaitingForRemote, AtvvEvent::Stopped]),
-        battery_results: VecDeque::from([Ok(atvv_bridge::BatteryPercentage::new(87))]),
-        ..Default::default()
-    };
-
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
-        .run()
-        .expect("waiting should stop cleanly");
-
-    assert!(boundaries.battery_reads.is_empty());
-}
-
-#[test]
-fn completed_capture_is_transcribed_committed_and_deleted() {
-    let frame = vec![0x11; 120];
-    let transcript = "quotes ' \"; $(still-data)\nsecond line\n\nfinal paragraph";
-    let mut boundaries = ControlledBoundaries {
-        atvv_events: VecDeque::from([
-            AtvvEvent::RemoteReady {
-                address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
-            },
-            control_at(0, vec![0x04, 0x03, 0x02, 0x65]),
-            AtvvEvent::AudioNotification(frame),
-            control_at(0, vec![0x00, 0x02]),
-            AtvvEvent::Stopped,
-        ]),
-        process_results: VecDeque::from([
-            Ok(CommandOutput {
-                status: 0,
-                stdout: format!(
-                    "Loading audio file: capture.wav\nAudio format: 16000 Hz, 1 channel(s), Int\nProcessing 240 samples (0.02s)...\n\n  {transcript}\t\n"
-                )
-                .into_bytes(),
-                stderr: Vec::new(),
-            }),
-            Ok(CommandOutput {
-                status: 0,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }),
-        ]),
-        ..Default::default()
-    };
-
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
-        .run()
-        .expect("a valid Capture should complete");
-
-    let (path, wav) = boundaries.wav.as_ref().expect("a WAV should be created");
-    assert_eq!(&wav[0..4], b"RIFF");
-    assert_eq!(&wav[8..12], b"WAVE");
-    assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
-    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
-    assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16);
-    assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 480);
-    assert_eq!(wav.len(), 44 + 240 * 2);
-    assert_eq!(i16::from_le_bytes([wav[44], wav[45]]), 1);
-    assert_eq!(i16::from_le_bytes([wav[46], wav[47]]), 2);
-    assert_eq!(i16::from_le_bytes([wav[522], wav[523]]), 240);
-    assert_eq!(
-        boundaries.commands,
-        [
-            Command {
-                program: "voxtype".into(),
-                args: vec!["transcribe".into(), path.display().to_string()],
-            },
-            Command {
-                program: "fcitx5-commit".into(),
-                args: vec!["--text".into(), transcript.into()],
-            },
-        ]
-    );
-    assert_eq!(
-        boundaries.removed_files.as_slice(),
-        std::slice::from_ref(path)
-    );
-    assert_eq!(
-        boundaries
-            .events
-            .iter()
-            .filter(|event| matches!(event, OperationalEvent::CaptureCompleted { .. }))
-            .collect::<Vec<_>>(),
-        [&OperationalEvent::CaptureCompleted {
-            at: SystemTime::UNIX_EPOCH,
-            stream_id: 0x65,
-            samples: 240,
-        }]
-    );
-    let handoff_event = boundaries
-        .events
-        .iter()
-        .find(|event| matches!(event, OperationalEvent::WavHandoffSucceeded { .. }))
-        .expect("successful handoff should emit diagnostics");
-    assert!(matches!(
-        handoff_event,
-        OperationalEvent::WavHandoffSucceeded {
-            address,
-            audio_bytes: 120,
-            outcome: WavHandoffOutcome::TextCommitted,
-            retained_wav: None,
-            ..
-        } if address == "AA:BB:CC:DD:EE:FF"
-    ));
-    assert!(!format!("{handoff_event:?}").contains(transcript));
-    let event_position = |matches: fn(&OperationalEvent) -> bool| {
-        boundaries
-            .events
-            .iter()
-            .position(matches)
-            .expect("Capture lifecycle event should be observable")
-    };
-    let capture_started = event_position(|event| {
-        matches!(
-            event,
-            OperationalEvent::CaptureStarted {
-                stream_id: 0x65,
-                ..
-            }
-        )
-    });
-    let capture_stopped =
-        event_position(|event| matches!(event, OperationalEvent::CaptureStopped { .. }));
-    let handoff_started =
-        event_position(|event| matches!(event, OperationalEvent::WavHandoffStarted { .. }));
-    let handoff_succeeded =
-        event_position(|event| matches!(event, OperationalEvent::WavHandoffSucceeded { .. }));
-    assert!(capture_started < capture_stopped);
-    assert!(capture_stopped < handoff_started);
-    assert!(handoff_started < handoff_succeeded);
-}
-
-#[test]
-fn missing_voxtype_retains_the_wav_and_reports_a_diagnostic_path() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "voxtype is not installed",
-    ))]);
-
-    run_capture(&mut boundaries);
-
-    let path = boundaries
-        .wav
-        .as_ref()
-        .expect("failed transcription should retain its WAV")
-        .0
-        .clone();
-    assert!(boundaries.removed_files.is_empty());
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffFailed {
-            at: SystemTime::UNIX_EPOCH,
-            address,
-            duration: Duration::ZERO,
-            audio_bytes: 120,
-            stage: IntegrationStage::Transcription,
-            retained_wav: Some(retained),
-            ..
-        } if address == "AA:BB:CC:DD:EE:FF" && retained == &path
-    )));
-}
-
-#[test]
-fn failed_transcription_retains_the_wav_without_logging_process_output() {
-    let transcript_marker = "PRIVATE TRANSCRIPT MARKER";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([Ok(CommandOutput {
-        status: 23,
-        stdout: transcript_marker.as_bytes().to_vec(),
-        stderr: transcript_marker.as_bytes().to_vec(),
-    })]);
-
-    run_capture(&mut boundaries);
-
-    let event = boundaries
-        .events
-        .iter()
-        .find(|event| matches!(event, OperationalEvent::WavHandoffFailed { .. }))
-        .expect("failed transcription should be diagnostic");
-    assert!(format!("{event:?}").contains("status 23"));
-    assert!(!format!("{event:?}").contains(transcript_marker));
-    assert!(boundaries.removed_files.is_empty());
-}
-
-#[test]
-fn failed_text_commit_is_not_retried_and_retains_the_wav() {
-    let transcript = "do not log this transcript";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([
-        successful_process(transcript),
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "fcitx5-commit is not installed",
-        )),
-    ]);
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(boundaries.commands.len(), 2, "Text Commit must not retry");
-    assert!(boundaries.removed_files.is_empty());
-    let event = boundaries
-        .events
-        .iter()
-        .find(|event| matches!(event, OperationalEvent::WavHandoffFailed { .. }))
-        .expect("failed Text Commit should be diagnostic");
-    assert!(matches!(
-        event,
-        OperationalEvent::WavHandoffFailed {
-            stage: IntegrationStage::TextCommit,
-            error,
-            retained_wav: Some(_),
-            ..
-        } if error.contains("fcitx5-commit")
-    ));
-    assert!(!format!("{event:?}").contains(transcript));
-}
-
-#[test]
-fn voxtype_no_speech_result_is_a_successful_no_op() {
-    let stdout = "Loading audio file: \"capture.wav\"\n\
-Audio format: 16000 Hz, 1 channel(s), Int\n\
-Processing 240 samples (0.02s)...\n\
-VAD: 0.00s speech (0.0% of audio)\n\
-No speech detected, skipping transcription.\n";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([successful_process(stdout)]);
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(boundaries.commands.len(), 1);
-    assert_eq!(boundaries.removed_files.len(), 1);
-    assert!(
-        boundaries
-            .events
-            .contains(&OperationalEvent::WavHandoffSucceeded {
-                at: SystemTime::UNIX_EPOCH,
-                address: "AA:BB:CC:DD:EE:FF".into(),
-                duration: Duration::ZERO,
-                audio_bytes: 120,
-                outcome: WavHandoffOutcome::NoSpeech,
-                retained_wav: None,
-            })
-    );
-}
-
-#[test]
-fn empty_transcript_after_voxtype_wrapper_output_is_a_successful_no_op() {
-    let stdout = "Loading audio file: capture.wav\nAudio format: 16000 Hz, 1 channel(s), Int\nProcessing 240 samples (0.02s)...\n\n\n";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([successful_process(stdout)]);
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(boundaries.commands.len(), 1);
-    assert_eq!(boundaries.removed_files.len(), 1);
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffSucceeded {
-            outcome: WavHandoffOutcome::NoSpeech,
-            ..
-        }
-    )));
-}
-
-#[test]
-fn unwrapped_paragraphs_preserve_all_internal_transcript_content() {
-    let transcript = "first paragraph\n\nsecond paragraph";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results =
-        VecDeque::from([successful_process(transcript), successful_process("")]);
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(
-        boundaries.commands[1].args,
-        ["--text", transcript],
-        "internal paragraph separators are transcript content"
-    );
-}
-
-#[test]
-fn transcript_that_starts_like_one_wrapper_line_is_not_rewritten() {
-    let transcript = "Loading audio file: notes\n\nsecond paragraph";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results =
-        VecDeque::from([successful_process(transcript), successful_process("")]);
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(boundaries.commands[1].args, ["--text", transcript]);
-}
-
-#[test]
-fn wrapped_no_speech_result_is_a_successful_no_op() {
-    let stdout = "Loading audio file: capture.wav\nProcessing 240 samples (0.02s)...\n\nNo speech detected, skipping transcription.\n";
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([successful_process(stdout)]);
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(boundaries.commands.len(), 1);
-    assert_eq!(boundaries.removed_files.len(), 1);
-}
-
-#[test]
-fn missing_integration_is_resolved_again_for_the_next_capture() {
-    let mut boundaries = ControlledBoundaries {
-        atvv_events: VecDeque::from([
-            AtvvEvent::RemoteReady {
-                address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
-            },
-            control_at(0, vec![0x04, 0x03, 0x02, 1]),
-            AtvvEvent::AudioNotification(vec![0x11; 120]),
-            control_at(0, vec![0x00, 0x02]),
-            control_at(1, vec![0x04, 0x03, 0x02, 2]),
-            AtvvEvent::AudioNotification(vec![0x22; 120]),
-            control_at(1, vec![0x00, 0x02]),
-            AtvvEvent::Stopped,
-        ]),
-        process_results: VecDeque::from([
-            Err(io::Error::new(io::ErrorKind::NotFound, "voxtype missing")),
-            successful_process(""),
-        ]),
-        ..Default::default()
-    };
-
-    run_capture(&mut boundaries);
-
-    assert_eq!(
-        boundaries
-            .commands
-            .iter()
-            .map(|command| command.program.as_str())
-            .collect::<Vec<_>>(),
-        ["voxtype", "voxtype"]
-    );
-    assert_eq!(boundaries.created_wavs.len(), 2);
-    assert_eq!(
-        boundaries.removed_files,
-        [boundaries.created_wavs[1].0.clone()]
-    );
-    assert_ne!(boundaries.removed_files[0], boundaries.created_wavs[0].0);
-}
-
-#[test]
-fn invalid_voxtype_output_retains_the_wav_as_a_transcription_failure() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.process_results = VecDeque::from([Ok(CommandOutput {
-        status: 0,
-        stdout: vec![0xff],
-        stderr: Vec::new(),
-    })]);
-
-    run_capture(&mut boundaries);
-
-    assert!(boundaries.removed_files.is_empty());
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffFailed {
-            stage: IntegrationStage::Transcription,
-            error,
-            retained_wav: Some(_),
-            ..
-        } if error.contains("non-UTF-8")
-    )));
-}
-
-#[test]
-fn keep_wav_retains_a_successful_completed_capture() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.config = Some("keep_wav = true\n".into());
-
-    Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .expect("startup should succeed")
-    .run()
-    .expect("the Capture should leave the daemon usable");
-
-    let retained_path = boundaries.created_wavs[0].0.clone();
-    assert!(boundaries.removed_files.is_empty());
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffSucceeded {
-            retained_wav: Some(path),
-            ..
-        } if path == &retained_path
-    )));
-}
-
-#[test]
-fn wav_creation_failure_is_reported_without_running_integrations() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.create_error = Some(io::ErrorKind::PermissionDenied);
-
-    run_capture(&mut boundaries);
-
-    assert!(boundaries.commands.is_empty());
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffFailed {
-            stage: IntegrationStage::WavCreation,
-            error,
-            retained_wav: None,
-            ..
-        } if error.contains("WAV")
-    )));
-}
-
-#[test]
-fn wav_cleanup_failure_reports_the_retained_diagnostic_path() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.remove_error = Some(io::ErrorKind::PermissionDenied);
-
-    run_capture(&mut boundaries);
-
-    let retained_path = boundaries.created_wavs[0].0.clone();
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffFailed {
-            stage: IntegrationStage::WavCleanup,
-            error,
-            retained_wav: Some(path),
-            ..
-        } if error.contains("delete")
-            && path == &retained_path
-    )));
 }
 
 #[test]
@@ -1018,30 +291,28 @@ fn disconnect_discards_capture_before_reattachment() {
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x04, 0x03, 0x02, 1]),
             AtvvEvent::AudioNotification(vec![0x11; 120]),
             AtvvEvent::WaitingForRemote,
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(1, vec![0x04, 0x03, 0x02, 2]),
             AtvvEvent::AudioNotification(vec![0x22; 120]),
             control_at(2, vec![0x00, 0x02]),
             AtvvEvent::Stopped,
         ]),
-        process_results: VecDeque::from([successful_process("")]),
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("reattachment should leave the daemon usable");
 
-    assert_eq!(boundaries.commands.len(), 1);
+    assert_eq!(boundaries.transcriptions.len(), 1);
     assert_eq!(wav_samples(&boundaries).len(), 240);
     assert_eq!(
         boundaries
@@ -1062,7 +333,7 @@ fn shutdown_discards_an_unfinished_capture() {
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x04, 0x03, 0x02, 1]),
             AtvvEvent::AudioNotification(vec![0x11; 120]),
@@ -1071,14 +342,12 @@ fn shutdown_discards_an_unfinished_capture() {
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("shutdown should stop cleanly");
 
-    assert!(boundaries.wav.is_none());
-    assert!(boundaries.commands.is_empty());
-    assert!(boundaries.removed_files.is_empty());
+    assert!(boundaries.transcriptions.is_empty());
+    assert!(boundaries.commits.is_empty());
     assert!(
         !boundaries
             .events
@@ -1095,39 +364,27 @@ fn shutdown_discards_an_unfinished_capture() {
 }
 
 #[test]
-fn maximum_duration_hands_off_collected_audio_without_a_stop_notification() {
-    let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
+fn maximum_duration_transcribes_collected_audio_without_a_stop_notification() {
+    let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
     let mut boundaries = ControlledBoundaries {
-        config: Some("max_duration_secs = 2\n".into()),
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x04, 0x03, 0x02, 0x65]),
             AtvvEvent::AudioNotification(vec![0x11; 120]),
             AtvvEvent::Stopped,
         ]),
-        process_results: VecDeque::from([Ok(CommandOutput {
-            status: 0,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        })]),
         timeout_after_events: Some(1),
         ..Default::default()
     };
 
-    let running = Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .expect("startup should succeed");
-    running
+    Application::new(&mut boundaries)
         .run()
         .expect("an expired Capture should complete and remain usable");
 
-    assert_eq!(boundaries.commands.len(), 1);
-    assert!(boundaries.wav.is_some());
+    assert_eq!(boundaries.transcriptions.len(), 1);
     assert!(boundaries.observed_deadlines.contains(&Some(deadline)));
     assert!(
         boundaries
@@ -1141,13 +398,12 @@ fn maximum_duration_hands_off_collected_audio_without_a_stop_notification() {
     assert!(
         boundaries
             .events
-            .contains(&OperationalEvent::WavHandoffSucceeded {
+            .contains(&OperationalEvent::TranscriptionSucceeded {
                 at: deadline,
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                duration: Duration::from_secs(2),
+                duration: Duration::from_secs(60),
                 audio_bytes: 120,
-                outcome: WavHandoffOutcome::NoSpeech,
-                retained_wav: None,
+                outcome: TranscriptionOutcome::NoSpeech,
             })
     );
 }
@@ -1155,51 +411,45 @@ fn maximum_duration_hands_off_collected_audio_without_a_stop_notification() {
 #[test]
 fn queued_notifications_cannot_extend_capture_beyond_the_duration_limit() {
     let mut boundaries = ControlledBoundaries {
-        config: Some("max_duration_secs = 2\n".into()),
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x04, 0x03, 0x02, 1]),
             AtvvEvent::AudioNotification(vec![0x11; 120]),
-            control_at(2, vec![0x99]),
+            control_at(60, vec![0x99]),
             AtvvEvent::AudioNotification(vec![0x11; 120]),
-            control_at(3, vec![0x04, 0x03, 0x02, 2]),
+            control_at(61, vec![0x04, 0x03, 0x02, 2]),
             AtvvEvent::Stopped,
         ]),
-        process_results: VecDeque::from([successful_process("")]),
         ..Default::default()
     };
 
-    Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .expect("startup should succeed")
-    .run()
-    .expect("queued notifications should not defeat the duration limit");
+    Application::new(&mut boundaries)
+        .run()
+        .expect("queued notifications should not defeat the duration limit");
 
     assert!(
         boundaries
             .events
             .contains(&OperationalEvent::CaptureCompleted {
-                at: SystemTime::UNIX_EPOCH + Duration::from_secs(2),
+                at: SystemTime::UNIX_EPOCH + Duration::from_secs(60),
                 stream_id: 1,
                 samples: 240,
             })
     );
-    assert_eq!(boundaries.wav.as_ref().unwrap().1.len(), 44 + 240 * 2);
+    assert_eq!(boundaries.transcriptions[0].len(), 44 + 240 * 2);
 }
 
 #[test]
-fn start_received_during_handoff_is_rejected_without_queueing_or_overlap() {
+fn start_received_during_transcription_is_rejected_without_queueing_or_overlap() {
     let frame = vec![0x11; 120];
     let mut boundaries = ControlledBoundaries {
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x04, 0x03, 0x02, 1]),
             AtvvEvent::AudioNotification(frame.clone()),
@@ -1212,19 +462,13 @@ fn start_received_during_handoff_is_rejected_without_queueing_or_overlap() {
             control_at(6, vec![0x00, 0x02]),
             AtvvEvent::Stopped,
         ]),
-        process_results: VecDeque::from([
-            successful_process("first"),
-            successful_process(""),
-            successful_process("second"),
-            successful_process(""),
-        ]),
-        process_durations: VecDeque::from([Duration::from_secs(1), Duration::from_secs(1)]),
-        wav_creation_duration: Duration::from_secs(1),
+        transcripts: VecDeque::from([Ok("first".into()), Ok("second".into())]),
+        transcription_duration: Duration::from_secs(2),
+        commit_duration: Duration::from_secs(1),
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("busy starts should not disrupt the daemon");
 
@@ -1244,7 +488,7 @@ fn start_received_during_handoff_is_rejected_without_queueing_or_overlap() {
             .filter(|event| matches!(
                 event,
                 OperationalEvent::ControlNotificationIgnored {
-                    issue: ControlNotificationIssue::WavHandoffBusy,
+                    issue: ControlNotificationIssue::TranscriptionBusy,
                     ..
                 }
             ))
@@ -1259,7 +503,7 @@ fn invalid_control_notifications_are_warned_and_do_not_corrupt_capture_state() {
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x00, 0x02]),
             control_at(1, vec![0x99, 0x01]),
@@ -1270,12 +514,10 @@ fn invalid_control_notifications_are_warned_and_do_not_corrupt_capture_state() {
             control_at(5, vec![0x00, 0x02]),
             AtvvEvent::Stopped,
         ]),
-        process_results: VecDeque::from([successful_process("")]),
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("invalid controls should not terminate the daemon");
 
@@ -1338,7 +580,7 @@ fn malformed_audio_outside_a_capture_is_warned_without_stopping_the_daemon() {
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             AtvvEvent::AudioNotification(vec![0; 119]),
             AtvvEvent::Stopped,
@@ -1346,8 +588,7 @@ fn malformed_audio_outside_a_capture_is_warned_without_stopping_the_daemon() {
         ..Default::default()
     };
 
-    Application::start(ConfigSelection::DefaultsOnly, &mut boundaries)
-        .expect("startup should succeed")
+    Application::new(&mut boundaries)
         .run()
         .expect("malformed audio should not stop the daemon");
 
@@ -1434,39 +675,166 @@ fn invalid_audio_sync_is_warned_and_leaves_decoder_state_safe() {
 }
 
 #[test]
-fn empty_expired_and_normally_stopped_captures_run_no_external_commands() {
+fn empty_expired_and_normally_stopped_captures_skip_transcription() {
     let mut boundaries = ControlledBoundaries {
-        config: Some("max_duration_secs = 2\n".into()),
         atvv_events: VecDeque::from([
             AtvvEvent::RemoteReady {
                 address: "AA:BB:CC:DD:EE:FF".into(),
-                profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
             },
             control_at(0, vec![0x04, 0x03, 0x02, 1]),
-            control_at(3, vec![0x04, 0x03, 0x02, 2]),
-            control_at(4, vec![0x00, 0x02]),
+            control_at(61, vec![0x04, 0x03, 0x02, 2]),
+            control_at(62, vec![0x00, 0x02]),
             AtvvEvent::Stopped,
         ]),
         timeout_after_events: Some(0),
         ..Default::default()
     };
 
-    Application::start(
-        ConfigSelection::Explicit("/etc/atvv-bridge.toml".into()),
-        &mut boundaries,
-    )
-    .expect("startup should succeed")
-    .run()
-    .expect("empty Captures should leave the daemon usable");
+    Application::new(&mut boundaries)
+        .run()
+        .expect("empty Captures should leave the daemon usable");
 
-    assert!(boundaries.commands.is_empty());
-    assert!(boundaries.wav.is_none());
+    assert!(boundaries.commits.is_empty());
+    assert!(boundaries.transcriptions.is_empty());
     assert!(
         !boundaries
             .events
             .iter()
             .any(|event| matches!(event, OperationalEvent::CaptureCompleted { .. }))
     );
+}
+
+#[test]
+fn completed_capture_transcribes_mono_16khz_wave_and_commits_once() {
+    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
+    boundaries
+        .transcripts
+        .push_back(Ok("  你好\n\n第二段  ".into()));
+
+    run_capture(&mut boundaries);
+
+    assert_eq!(boundaries.transcriptions.len(), 1);
+    let wav = &boundaries.transcriptions[0];
+    assert_eq!(&wav[..12], b"RIFF\x04\x02\0\0WAVE");
+    assert_eq!(&wav[12..24], b"fmt \x10\0\0\0\x01\0\x01\0");
+    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+    assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+    assert_eq!(&wav[36..44], b"data\xe0\x01\0\0");
+    assert_eq!(wav_samples(&boundaries).len(), 240);
+    assert_eq!(boundaries.commits, ["你好\n\n第二段"]);
+    assert!(boundaries.events.iter().any(|event| matches!(
+        event,
+        OperationalEvent::TranscriptionSucceeded {
+            outcome: TranscriptionOutcome::TextCommitted,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn transcription_failure_skips_text_commit_and_leaves_the_daemon_usable() {
+    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
+    assert_eq!(boundaries.atvv_events.pop_back(), Some(AtvvEvent::Stopped));
+    boundaries.atvv_events.extend([
+        control_at(2, vec![0x04, 0x03, 0x02, 2]),
+        AtvvEvent::AudioNotification(vec![0x11; 120]),
+        control_at(3, vec![0x00, 0x02]),
+        AtvvEvent::Stopped,
+    ]);
+    boundaries
+        .transcripts
+        .extend([Err("network timeout".into()), Ok("next".into())]);
+
+    run_capture(&mut boundaries);
+
+    assert_eq!(boundaries.transcriptions.len(), 2);
+    assert_eq!(boundaries.commits, ["next"]);
+    assert!(boundaries.events.iter().any(|event| matches!(
+        event,
+        OperationalEvent::TranscriptionFailed {
+            stage: IntegrationStage::Transcription,
+            error,
+            ..
+        } if error == "network timeout"
+    )));
+}
+
+#[test]
+fn blank_transcript_skips_text_commit() {
+    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
+    boundaries.transcripts.push_back(Ok(" \n ".into()));
+
+    run_capture(&mut boundaries);
+
+    assert!(boundaries.commits.is_empty());
+    assert!(boundaries.events.iter().any(|event| matches!(
+        event,
+        OperationalEvent::TranscriptionSucceeded {
+            outcome: TranscriptionOutcome::NoSpeech,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn commit_failure_is_reported_without_retrying_or_logging_the_transcript() {
+    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
+    boundaries.transcripts.push_back(Ok("private".into()));
+    boundaries.commit_error = Some(io::Error::other("fcitx service unavailable"));
+
+    run_capture(&mut boundaries);
+
+    assert_eq!(boundaries.commits, ["private"]);
+    assert!(boundaries.events.iter().any(|event| matches!(
+        event,
+        OperationalEvent::TranscriptionFailed {
+            stage: IntegrationStage::TextCommit,
+            error,
+            ..
+        } if error == "fcitx service unavailable"
+    )));
+}
+
+#[test]
+fn shutdown_cancels_late_transcription_without_committing_text() {
+    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
+    boundaries.transcripts.push_back(Ok("late".into()));
+    boundaries.cancel_after_transcription = true;
+
+    run_capture(&mut boundaries);
+
+    assert!(boundaries.commits.is_empty());
+    assert!(matches!(
+        boundaries.events.last(),
+        Some(OperationalEvent::DaemonStopped { .. })
+    ));
+}
+
+#[test]
+fn a_burst_of_queued_audio_is_bounded_by_the_sixty_second_sample_limit() {
+    let mut boundaries = ControlledBoundaries {
+        atvv_events: [
+            AtvvEvent::RemoteReady {
+                address: "AA:BB:CC:DD:EE:FF".into(),
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+            },
+            control_at(0, vec![0x04, 0x03, 0x02, 1]),
+        ]
+        .into_iter()
+        .chain(std::iter::repeat_n(
+            AtvvEvent::AudioNotification(vec![0x11; 120]),
+            4_002,
+        ))
+        .chain([control_at(0, vec![0x00, 0x02]), AtvvEvent::Stopped])
+        .collect(),
+        ..Default::default()
+    };
+
+    run_capture(&mut boundaries);
+
+    assert_eq!(boundaries.transcriptions.len(), 1);
+    assert_eq!(boundaries.transcriptions[0].len(), 44 + 2 * 16_000 * 60);
 }
 
 fn control_at(seconds: u64, payload: Vec<u8>) -> AtvvEvent {
@@ -1480,120 +848,32 @@ fn control_at_millis(milliseconds: u64, payload: Vec<u8>) -> AtvvEvent {
     })
 }
 
-fn successful_process(stdout: &str) -> io::Result<CommandOutput> {
-    Ok(CommandOutput {
-        status: 0,
-        stdout: stdout.as_bytes().to_vec(),
-        stderr: Vec::new(),
-    })
-}
-
 fn capture_boundaries<const N: usize>(audio_events: [AtvvEvent; N]) -> ControlledBoundaries {
-    let mut atvv_events = VecDeque::from([
-        AtvvEvent::RemoteReady {
-            address: "AA:BB:CC:DD:EE:FF".into(),
-            profile: atvv_bridge::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
-        },
-        control_at(0, vec![0x04, 0x03, 0x02, 1]),
-    ]);
-    atvv_events.extend(audio_events);
-    atvv_events.extend([control_at(0, vec![0x00, 0x02]), AtvvEvent::Stopped]);
     ControlledBoundaries {
-        atvv_events,
-        process_results: VecDeque::from([successful_process("")]),
+        atvv_events: [
+            AtvvEvent::RemoteReady {
+                address: "AA:BB:CC:DD:EE:FF".into(),
+                profile: remote_input::AtvvProfile::XIAOMI_V1_HTT_16KHZ_120,
+            },
+            control_at(0, vec![0x04, 0x03, 0x02, 1]),
+        ]
+        .into_iter()
+        .chain(audio_events)
+        .chain([control_at(1, vec![0x00, 0x02]), AtvvEvent::Stopped])
+        .collect(),
         ..Default::default()
     }
 }
 
 fn run_capture(boundaries: &mut ControlledBoundaries) {
-    Application::start(ConfigSelection::DefaultsOnly, boundaries)
-        .expect("startup should succeed")
+    Application::new(boundaries)
         .run()
-        .expect("the Capture should leave the daemon usable");
-}
-
-#[test]
-fn online_capture_commits_once_and_keeps_the_provider_selected_at_start() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.live_provider = Some(atvv_bridge::transcription::Provider::Openai);
-    boundaries.change_provider_on_audio = Some(atvv_bridge::transcription::Provider::Volcengine);
-    boundaries
-        .online_results
-        .push_back(Ok(Some("文本\n'$(echo unsafe)'".into())));
-    boundaries.process_results = [successful_process("")].into();
-    run_capture(&mut boundaries);
-    assert_eq!(
-        boundaries.online_calls[0].provider,
-        atvv_bridge::transcription::Provider::Openai
-    );
-    assert_eq!(
-        boundaries.live_provider,
-        Some(atvv_bridge::transcription::Provider::Volcengine)
-    );
-    assert_eq!(boundaries.commands.len(), 1);
-    assert_eq!(boundaries.commands[0].program, "fcitx5-commit");
-    assert_eq!(
-        boundaries.commands[0].args,
-        ["--text", "文本\n'$(echo unsafe)'"]
-    );
-    assert_eq!(boundaries.removed_files.len(), 1);
-}
-
-#[test]
-fn online_failures_do_not_fallback_retry_or_delete_wav() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.live_provider = Some(atvv_bridge::transcription::Provider::Aliyun);
-    boundaries
-        .online_results
-        .push_back(Err("在线服务限流，请稍后重试".into()));
-    run_capture(&mut boundaries);
-    assert_eq!(boundaries.online_calls.len(), 1);
-    assert!(boundaries.commands.is_empty() && boundaries.removed_files.is_empty());
-    assert!(boundaries.events.iter().any(|event| matches!(
-        event,
-        OperationalEvent::WavHandoffFailed {
-            retained_wav: Some(_),
-            stage: IntegrationStage::Transcription,
-            ..
-        }
-    )));
-}
-
-#[test]
-fn cancelled_online_result_never_commits_late_text() {
-    let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-    boundaries.live_provider = Some(atvv_bridge::transcription::Provider::Openai);
-    boundaries.cancel_after_transcription = true;
-    boundaries
-        .online_results
-        .push_back(Ok(Some("late-transcript-marker".into())));
-    run_capture(&mut boundaries);
-    assert!(boundaries.commands.is_empty() && boundaries.removed_files.is_empty());
-    assert!(!format!("{:?}", boundaries.events).contains("late-transcript-marker"));
-}
-
-#[test]
-fn online_no_speech_and_keep_wav_preserve_the_existing_lifecycle() {
-    for (text, keep) in [(None, false), (Some("文字".into()), true)] {
-        let mut boundaries = capture_boundaries([AtvvEvent::AudioNotification(vec![0x11; 120])]);
-        boundaries.config = Some(format!("keep_wav = {keep}"));
-        boundaries.live_provider = Some(atvv_bridge::transcription::Provider::Openai);
-        boundaries.online_results.push_back(Ok(text.clone()));
-        Application::start(
-            ConfigSelection::Explicit("/config.toml".into()),
-            &mut boundaries,
-        )
-        .unwrap()
-        .run()
-        .unwrap();
-        assert_eq!(boundaries.commands.len(), usize::from(text.is_some()));
-        assert_eq!(boundaries.removed_files.len(), usize::from(!keep));
-    }
+        .expect("scripted capture should complete");
 }
 
 fn wav_samples(boundaries: &ControlledBoundaries) -> Vec<i16> {
-    boundaries.wav.as_ref().expect("a WAV should be created").1[44..]
+    boundaries.transcriptions[0][44..]
         .chunks_exact(2)
-        .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
         .collect()
 }

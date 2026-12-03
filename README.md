@@ -1,48 +1,55 @@
-# 小米语音遥控器适配 Linux 电脑
+# Remote Input
 
-让小米蓝牙遥控器 2 Pro 在 Linux 电脑上用来语音输入和控制按键。
+让小米蓝牙遥控器 2 Pro（2717:32B8）在 Linux 上提供两种输入：按住语音键说话，松开后通过阿里云一句话识别将文字输入当前应用；其他按键通过 Linux HID 工作，可自定义映射。
 
-按住遥控器的语音键说话，松开后自动转成文字，输入到当前应用。
-默认通过 [Voxtype](https://github.com/peteonrails/voxtype) 识别，也可以选择 OpenAI、火山引擎或阿里云在线识别。
+## 安装与配置
 
-目前支持小米蓝牙遥控器 2 Pro（`2717:32b8`）。
-
-## 使用前
-
-- Linux 桌面使用 BlueZ 蓝牙和 Fcitx 5 输入法。
-- 遥控器已通过系统蓝牙设置与电脑配对。
-- 安装 `fcitx5-commit`，用于将识别结果输入当前应用。
-- 默认识别方式需要安装 Voxtype；选择在线识别则需要对应服务的凭据和系统密钥环。
-
-## 安装
-
-从源码构建需要 Rust 1.85 或更新版本、GTK4 / Libadwaita 开发库及 Debian 打包工具。
+先用系统蓝牙设置配对遥控器。语音输入需要 BlueZ、Fcitx 5 和当前用户可执行的 `fcitx5-commit`。从源码打包需要 Rust、jq 和 dpkg-dev。
 
 ```sh
 scripts/build-deb.sh
-sudo apt install ./target/debian/atvv-bridge_*.deb
+sudo apt install ./target/debian/remote-input_*.deb
+install -d -m 700 ~/.config/remote-input
+install -m 600 /usr/share/doc/remote-input/config.toml ~/.config/remote-input/config.toml
 ```
 
-安装后，断开并重新连接遥控器。从应用菜单打开 **ATVV Voice Bridge** 即可使用；以后登录桌面时会自动启动。
+最后一条命令用于首次配置。打开 `~/.config/remote-input/config.toml`，填写阿里云上海地域智能语音交互项目的 AppKey，以及有权申请语音服务令牌的 AccessKey。配置文件包含明文凭据，请保持权限为 `600`。
 
-## 使用
+```toml
+[aliyun]
+app_key = "你的项目 AppKey"
+access_key_id = "你的 AccessKey ID"
+access_key_secret = "你的 AccessKey Secret"
 
-1. 打开需要输入文字的应用，将光标放到输入位置。
-2. 按住遥控器语音键说话。
-3. 松开语音键，等待文字输入。
+[buttons]
+menu = "KEY_HOME"
+```
 
-在应用的「语音识别」页面可以切换识别服务。使用在线识别时，填写所需凭据并点击「保存并使用」；凭据保存在系统密钥环中。在线识别会上传录音，可能产生服务费用。
+## 语音输入
 
-识别失败时会保留录音文件，状态页会显示错误和文件路径。可以重新录音，或手动切回 Voxtype。阿里云单次录音最长 60 秒。
+安装后重新连接遥控器。在桌面会话中执行 `remote-input` 即可前台运行。需要登录时自动启动，可改用用户服务：
 
-在 **Button Mapping** 页面可以修改方向、确认、返回、音量等按键的作用。保存后需重新连接遥控器。电源键默认禁用，语音键专用于语音输入。
+```sh
+systemctl --user enable --now remote-input.service
+```
 
-有托盘时，关闭窗口仍可继续使用；停止程序请在托盘菜单选择 **Quit**。
+将光标放在输入框，按住语音键说话，然后松开。每段录音最长 60 秒，保存在内存中，识别时会上传至阿里云，可能产生费用。修改凭据后重启程序或执行 `systemctl --user restart remote-input`。服务错误可用 `journalctl --user -u remote-input` 查看。
+
+## HID 按键
+
+在 `[buttons]` 中填写要修改的按键。可用名称为 `power`、`confirm`、`up`、`down`、`left`、`right`、`back`、`volume_up`、`volume_down`、`menu` 和 `live`。值可为 Linux 键名（如 `KEY_SPACE`）、`disabled` 或 `original`。电源键默认禁用，语音键保留给录音。
+
+```sh
+sudo remote-input apply-buttons "$HOME/.config/remote-input/config.toml"
+```
+
+重新连接遥控器后生效。映射由系统 udev hwdb 应用，对这台电脑上同型号的遥控器有效。清空 `[buttons]` 后再次执行并重连，即可恢复软件包默认值。
 
 ## 卸载
 
 ```sh
-sudo apt remove atvv-bridge
+systemctl --user disable --now remote-input.service
+sudo apt remove remote-input
 ```
 
-卸载后重新连接遥控器，恢复原有按键行为。
+重新连接遥控器后恢复系统原有的按键行为。

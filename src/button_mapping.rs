@@ -1,262 +1,238 @@
-use std::{collections::BTreeMap, fmt};
-
-mod generated;
-pub use generated::{
-    LOGICAL_KEYS, REGISTRY_CATALOG_VERSION, REGISTRY_LICENSE, REGISTRY_LINUX_TAG,
-    REGISTRY_SOURCE_SHA256, REGISTRY_SOURCE_URL,
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt::Write as _,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write as _},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
+    path::Path,
+    process::Command,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LogicalKey {
-    symbol: &'static str,
-    code: u16,
-    label: &'static str,
-}
+mod generated;
+use generated::LOGICAL_KEYS;
 
-impl LogicalKey {
-    pub const fn symbol(self) -> &'static str {
-        self.symbol
-    }
-    pub const fn code(self) -> u16 {
-        self.code
-    }
-    pub const fn label(self) -> &'static str {
-        self.label
-    }
-}
+const HWDB_DIRECTORY: &str = "/etc/udev/hwdb.d";
+const MANAGED_FILENAME: &str = "99-remote-input-button-mapping.hwdb";
+const REMOTE_MODALIAS: &str = "evdev:input:b0005v2717p32B8*";
+const BUTTONS: &[(&str, &str)] = &[
+    ("power", "70066"),
+    ("confirm", "70028"),
+    ("up", "70052"),
+    ("down", "70051"),
+    ("left", "70050"),
+    ("right", "7004f"),
+    ("back", "700f1"),
+    ("volume_up", "70080"),
+    ("volume_down", "70081"),
+    ("menu", "70065"),
+    ("live", "70035"),
+];
 
-pub const CATALOG_VERSION: u32 = 1;
-pub const VENDOR_ID: &str = "2717";
-pub const PRODUCT_ID: &str = "32B8";
-
-pub fn logical_key_by_symbol(symbol: &str) -> Option<LogicalKey> {
-    LOGICAL_KEYS
-        .iter()
-        .copied()
-        .find(|key| key.symbol == symbol)
-}
-pub fn logical_keys_matching(label: &str) -> Vec<LogicalKey> {
-    let needle = label.to_ascii_lowercase();
-    LOGICAL_KEYS
-        .iter()
-        .copied()
-        .filter(|key| {
-            key.label.to_ascii_lowercase().contains(&needle)
-                || key.symbol.to_ascii_lowercase().contains(&needle)
-        })
-        .collect()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ButtonId {
-    Power,
-    Confirm,
-    Up,
-    Down,
-    Left,
-    Right,
-    Back,
-    VolumeUp,
-    VolumeDown,
-    Menu,
-    Live,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PhysicalButton {
-    pub id: ButtonId,
-    pub scan_code: &'static str,
-    pub native_key: &'static str,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ButtonCatalog;
-
-impl ButtonCatalog {
-    pub const fn v1() -> &'static [PhysicalButton; 11] {
-        &[
-            PhysicalButton {
-                id: ButtonId::Power,
-                scan_code: "70066",
-                native_key: "KEY_POWER",
-            },
-            PhysicalButton {
-                id: ButtonId::Confirm,
-                scan_code: "70028",
-                native_key: "KEY_ENTER",
-            },
-            PhysicalButton {
-                id: ButtonId::Up,
-                scan_code: "70052",
-                native_key: "KEY_UP",
-            },
-            PhysicalButton {
-                id: ButtonId::Down,
-                scan_code: "70051",
-                native_key: "KEY_DOWN",
-            },
-            PhysicalButton {
-                id: ButtonId::Left,
-                scan_code: "70050",
-                native_key: "KEY_LEFT",
-            },
-            PhysicalButton {
-                id: ButtonId::Right,
-                scan_code: "7004f",
-                native_key: "KEY_RIGHT",
-            },
-            PhysicalButton {
-                id: ButtonId::Back,
-                scan_code: "700f1",
-                native_key: "KEY_BACK",
-            },
-            PhysicalButton {
-                id: ButtonId::VolumeUp,
-                scan_code: "70080",
-                native_key: "KEY_VOLUMEUP",
-            },
-            PhysicalButton {
-                id: ButtonId::VolumeDown,
-                scan_code: "70081",
-                native_key: "KEY_VOLUMEDOWN",
-            },
-            PhysicalButton {
-                id: ButtonId::Menu,
-                scan_code: "70065",
-                native_key: "KEY_COMPOSE",
-            },
-            PhysicalButton {
-                id: ButtonId::Live,
-                scan_code: "70035",
-                native_key: "KEY_GRAVE",
-            },
-        ]
-    }
-}
-
-fn catalog_button(id: ButtonId) -> &'static PhysicalButton {
-    ButtonCatalog::v1()
-        .iter()
-        .find(|button| button.id == id)
-        .expect("every catalog button has metadata")
-}
-
-impl ButtonId {
-    pub const ALL: [Self; 11] = [
-        Self::Power,
-        Self::Confirm,
-        Self::Up,
-        Self::Down,
-        Self::Left,
-        Self::Right,
-        Self::Back,
-        Self::VolumeUp,
-        Self::VolumeDown,
-        Self::Menu,
-        Self::Live,
-    ];
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Power => "power",
-            Self::Confirm => "confirm",
-            Self::Up => "up",
-            Self::Down => "down",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Back => "back",
-            Self::VolumeUp => "volume_up",
-            Self::VolumeDown => "volume_down",
-            Self::Menu => "menu",
-            Self::Live => "live",
-        }
-    }
-    pub fn scan_code(self) -> &'static str {
-        catalog_button(self).scan_code
-    }
-    pub fn native_key(self) -> &'static str {
-        catalog_button(self).native_key
-    }
-    pub const fn default_target(self) -> MappingTarget {
-        if matches!(self, Self::Power) {
-            MappingTarget::Disabled
-        } else {
-            MappingTarget::Original
-        }
-    }
-}
-
-impl TryFrom<&str> for ButtonId {
-    type Error = ();
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::ALL
-            .into_iter()
-            .find(|id| id.as_str() == value)
-            .ok_or(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MappingTarget {
-    Original,
-    Disabled,
-    Key(LogicalKey),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mapping(BTreeMap<ButtonId, MappingTarget>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MappingError {
-    MissingButton(ButtonId),
-    DuplicateButton(ButtonId),
-    UnknownButton,
-    InvalidKey,
-}
-
-impl Mapping {
-    pub fn defaults() -> Self {
-        Self(
-            ButtonId::ALL
-                .into_iter()
-                .map(|id| (id, id.default_target()))
-                .collect(),
+/// Installs the Xiaomi remote's HID mappings. Reconnect the remote after applying changes.
+pub fn apply(buttons: &BTreeMap<String, String>) -> Result<(), Box<dyn Error>> {
+    let source = render(buttons)?;
+    // SAFETY: geteuid does not take arguments or access memory from Rust.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "run apply-buttons with sudo",
         )
+        .into());
     }
-    pub fn from_entries(
-        entries: impl IntoIterator<Item = (ButtonId, MappingTarget)>,
-    ) -> Result<Self, MappingError> {
-        let mut map = BTreeMap::new();
-        for (button, target) in entries {
-            if map.insert(button, target).is_some() {
-                return Err(MappingError::DuplicateButton(button));
-            }
+    install(Path::new(HWDB_DIRECTORY), source.as_deref(), || {
+        let status = Command::new("/usr/bin/systemd-hwdb")
+            .args(["--strict", "update"])
+            .status()
+            .map_err(|error| io::Error::other(format!("could not run systemd-hwdb: {error}")))?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "systemd-hwdb update failed ({status})"
+            )));
         }
-        for id in ButtonId::ALL {
-            if !map.contains_key(&id) {
-                return Err(MappingError::MissingButton(id));
-            }
-        }
-        if map.len() != ButtonId::ALL.len() {
-            return Err(MappingError::UnknownButton);
-        }
-        if map
-            .values()
-            .any(|target| matches!(target, MappingTarget::Key(key) if !LOGICAL_KEYS.contains(key)))
-        {
-            return Err(MappingError::InvalidKey);
-        }
-        Ok(Self(map))
-    }
-    pub fn get(&self, id: ButtonId) -> MappingTarget {
-        self.0[&id]
-    }
-    pub fn iter(&self) -> impl Iterator<Item = (ButtonId, MappingTarget)> + '_ {
-        self.0.iter().map(|(&id, &target)| (id, target))
-    }
+        Ok(())
+    })?;
+    Ok(())
 }
 
-impl fmt::Display for ButtonId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+fn render(buttons: &BTreeMap<String, String>) -> io::Result<Option<String>> {
+    let mut rules = String::new();
+    for (button, target) in buttons {
+        let scan_code = BUTTONS
+            .iter()
+            .find(|(name, _)| name == button)
+            .map(|(_, scan_code)| scan_code)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown button {button:?}"),
+                )
+            })?;
+        let value = match target.as_str() {
+            "original" if button == "power" => "power".to_owned(),
+            "original" => continue,
+            "disabled" => "reserved".to_owned(),
+            key if LOGICAL_KEYS.contains(&key) => key["KEY_".len()..].to_ascii_lowercase(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "invalid target {target:?} for button {button:?}. Use a Linux KEY_* name, \"disabled\", or \"original\""
+                    ),
+                ));
+            }
+        };
+        writeln!(rules, " KEYBOARD_KEY_{scan_code}={value}").expect("writing to a String succeeds");
+    }
+    Ok((!rules.is_empty()).then(|| {
+        format!("# Generated by remote-input from [buttons].\n\n{REMOTE_MODALIAS}\n{rules}")
+    }))
+}
+
+fn install(
+    directory: &Path,
+    source: Option<&str>,
+    update_database: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let lock = File::open(directory)?;
+    // SAFETY: lock owns a valid descriptor and releases the lock when dropped.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("could not lock the hwdb directory: {error}"),
+        ));
+    }
+
+    let path = directory.join(MANAGED_FILENAME);
+    let previous = read_managed_source(&path)?;
+    replace_source(&path, source.map(str::as_bytes))?;
+    if let Err(error) = lock.sync_all().and_then(|()| update_database()) {
+        let restore = replace_source(&path, previous.as_deref())
+            .and_then(|()| lock.sync_all())
+            .and_then(|()| update_database());
+        if let Err(restore_error) = restore {
+            return Err(io::Error::other(format!(
+                "could not apply the mapping ({error}). Restoring the previous mapping failed ({restore_error})"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn read_managed_source(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must be a regular file", path.display()),
+        ));
+    }
+    let mut source = Vec::new();
+    file.read_to_end(&mut source)?;
+    Ok(Some(source))
+}
+
+fn replace_source(path: &Path, source: Option<&[u8]>) -> io::Result<()> {
+    if let Some(source) = source {
+        let directory = path
+            .parent()
+            .expect("the managed source is in the hwdb directory");
+        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.write_all(source)?;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        staged.as_file().sync_all()?;
+        staged.persist(path)?;
+    } else {
+        match fs::remove_file(path) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn buttons(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(button, target)| (button.to_string(), target.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn renders_only_configured_overrides_for_the_xiaomi_remote() {
+        let source = render(&buttons(&[
+            ("confirm", "KEY_SPACE"),
+            ("live", "disabled"),
+            ("menu", "original"),
+            ("power", "original"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            source.lines().skip(2).collect::<Vec<_>>(),
+            [
+                REMOTE_MODALIAS,
+                " KEYBOARD_KEY_70028=space",
+                " KEYBOARD_KEY_70035=reserved",
+                " KEYBOARD_KEY_70066=power",
+            ]
+        );
+        assert_eq!(render(&buttons(&[("menu", "original")])).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_uncataloged_buttons_and_invalid_targets() {
+        for entries in [
+            &[("voice", "KEY_SPACE")],
+            &[("menu", "KEY_INVALID")],
+            &[("menu", "KEY_SPACE\n KEYBOARD_KEY_70066=power")],
+        ] {
+            assert_eq!(
+                render(&buttons(entries)).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn restores_the_previous_source_on_update_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(MANAGED_FILENAME);
+        fs::write(&path, "previous").unwrap();
+        let first_update = Cell::new(true);
+        let result = install(directory.path(), Some("new"), || {
+            if first_update.replace(false) {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+                return Err(io::Error::other("update failed"));
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "update failed");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous");
+        install(directory.path(), None, || Ok(())).unwrap();
+        assert!(!path.exists());
     }
 }
