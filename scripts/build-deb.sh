@@ -26,41 +26,32 @@ architecture=$(dpkg --print-architecture)
 cargo build --manifest-path "$repo_dir/Cargo.toml" --release --locked
 
 package_root="$build_dir/debian/$package_name"
-install -Dm755 "$target_dir/release/atvv-bridge" \
-    "$package_root/usr/bin/atvv-bridge"
-install -Dm755 "$target_dir/release/atvv-button-mapping-helper" \
-    "$package_root/usr/libexec/atvv-bridge/atvv-button-mapping-helper"
-install -Dm644 "$repo_dir/packaging/90-atvv-bridge.hwdb" \
-    "$package_root/usr/lib/udev/hwdb.d/90-atvv-bridge.hwdb"
-install -Dm644 "$repo_dir/packaging/io.github.atvv_bridge.desktop" \
-    "$package_root/usr/share/applications/io.github.atvv_bridge.desktop"
-install -Dm644 "$repo_dir/packaging/io.github.atvv_bridge-autostart.desktop" \
-    "$package_root/etc/xdg/autostart/io.github.atvv_bridge.desktop"
-install -Dm644 "$repo_dir/packaging/io.github.atvv_bridge.button-mapping.policy" \
-    "$package_root/usr/share/polkit-1/actions/io.github.atvv_bridge.button-mapping.policy"
-install -Dm644 "$repo_dir/README.md" \
-    "$package_root/usr/share/doc/atvv-bridge/README.md"
+install -Dm755 "$target_dir/release/remote-input" "$package_root/usr/bin/remote-input"
+install -Dm644 "$repo_dir/packaging/90-remote-input.hwdb" "$package_root/usr/lib/udev/hwdb.d/90-remote-input.hwdb"
+install -Dm644 "$repo_dir/packaging/remote-input.service" "$package_root/usr/lib/systemd/user/remote-input.service"
+for file in README.md packaging/config.toml; do
+    install -Dm644 "$repo_dir/$file" "$package_root/usr/share/doc/remote-input/${file##*/}"
+done
 
 mkdir -p "$build_dir/debian"
 cat >"$build_dir/debian/control" <<EOF
 Source: $package_name
 Section: utils
 Priority: optional
-Maintainer: atvv-bridge contributors <4n9le-bot@users.noreply.github.com>
+Maintainer: remote-input contributors <4n9le-bot@users.noreply.github.com>
 Standards-Version: 4.7.0
 
 Package: $package_name
 Architecture: $architecture
-Description: ATVV Remote to Voxtype voice bridge
+Description: Bluetooth remote voice and button input
 EOF
 
 shlib_output=$(
     cd "$build_dir"
     dpkg-shlibdeps -O \
-        -e"debian/$package_name/usr/bin/atvv-bridge" \
-        -e"debian/$package_name/usr/libexec/atvv-bridge/atvv-button-mapping-helper"
+        -e"debian/$package_name/usr/bin/remote-input"
 )
-dependencies="${shlib_output#shlibs:Depends=}, pkexec, udev, libsecret-tools, ca-certificates"
+dependencies="${shlib_output#shlibs:Depends=}, bluez, udev, ca-certificates"
 installed_size=$(du -sk "$package_root" | cut -f1)
 
 mkdir -p "$package_root/DEBIAN"
@@ -72,13 +63,14 @@ Version: $package_version
 Section: utils
 Priority: optional
 Architecture: $architecture
-Maintainer: atvv-bridge contributors <4n9le-bot@users.noreply.github.com>
+Maintainer: remote-input contributors <4n9le-bot@users.noreply.github.com>
 Installed-Size: $installed_size
 Depends: $dependencies
+Conflicts: atvv-bridge
+Replaces: atvv-bridge
 Homepage: https://github.com/4n9le-bot/mi-remote-control-for-linux
-Description: ATVV Remote to Voxtype voice bridge
- Connects a paired ATVV Remote to Voxtype and Fcitx 5 from an unprivileged
- graphical desktop session.
+Description: Bluetooth remote voice and button input
+ Transcribes remote microphone audio with Alibaba Cloud and delivers text to Fcitx 5.
 EOF
 
 mkdir -p -- "$output_dir"

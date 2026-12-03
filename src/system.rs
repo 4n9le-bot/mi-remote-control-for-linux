@@ -1,75 +1,83 @@
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    io,
-    path::Path,
-    process,
-    sync::mpsc,
+    error::Error,
+    io, process,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures_lite::{StreamExt, future};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-
-use crate::{
-    ATVV_CHARACTERISTIC_UUIDS, AttachmentMonitor, AtvvChange, AtvvEvent, AtvvGatt, AtvvTransport,
-    BatteryPercentage, BluezClient, BluezSnapshot, Clock, Command, CommandOutput,
-    ControlNotification, DesktopStatus, Device, GattCharacteristic, GattService,
-    LatestDesktopStatus, OperationalEvent, OperationalEvents, ProcessExecutor, Storage,
-    get_caps_request,
+use signal_hook::{
+    consts::signal::{SIGINT, SIGTERM},
+    iterator::Signals,
 };
 
-static UNIQUE_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+use crate::{
+    Application, AttachmentMonitor, AtvvChange, AtvvEvent, AtvvGatt, AtvvTransport, BluezSnapshot,
+    Clock, ControlNotification, Device, GattCharacteristic, GattService, OperationalEvent,
+    OperationalEvents, TranscriptOutput, config::Config, get_caps_request,
+    transcription::AliyunTranscriber,
+};
 
-#[derive(Default)]
-pub struct SystemBoundaries {
+const MAX_PENDING_CHANGES: usize = 512;
+
+pub fn run(config: Config) -> Result<(), Box<dyn Error>> {
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_signal) = async_channel::bounded(1);
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    let signal_handle = signals.handle();
+    let signal_thread = thread::Builder::new()
+        .name("shutdown-signals".into())
+        .spawn({
+            let shutdown_requested = shutdown_requested.clone();
+            move || {
+                if signals.forever().next().is_some() {
+                    shutdown_requested.store(true, Ordering::Relaxed);
+                    let _ = shutdown_tx.try_send(());
+                }
+            }
+        })?;
+    let transcriber =
+        AliyunTranscriber::new(config.aliyun).with_cancellation(shutdown_requested.clone());
+    let mut boundaries = SystemBoundaries {
+        attachment: AttachmentMonitor::default(),
+        bluez: None,
+        event_watch: None,
+        watched_remote: None,
+        shutdown_requested,
+        shutdown_signal,
+        transcriber,
+    };
+    let result = Application::new(&mut boundaries).run();
+    signal_handle.close();
+    let _ = signal_thread.join();
+    result.map_err(Into::into)
+}
+
+struct SystemBoundaries {
     attachment: AttachmentMonitor,
     bluez: Option<zbus::blocking::Connection>,
     event_watch: Option<EventWatch>,
-    notification_roles: HashMap<String, NotificationRole>,
+    watched_remote: Option<WatchedRemote>,
     shutdown_requested: Arc<AtomicBool>,
-    signal_handlers_installed: bool,
-    status: DesktopStatus,
-    status_updates: Option<LatestDesktopStatus>,
-    transcription_settings: Option<crate::transcription_settings::SharedSettings>,
-    online: Option<
-        crate::transcription::OnlineTranscriber<
-            crate::transcription::SystemHttp,
-            crate::transcription_settings::SystemKeyring,
-        >,
-    >,
+    shutdown_signal: async_channel::Receiver<()>,
+    transcriber: AliyunTranscriber,
 }
 
-impl SystemBoundaries {
-    pub fn with_transcription(
-        status_updates: LatestDesktopStatus,
-        settings: crate::transcription_settings::SharedSettings,
-        cancel: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            status_updates: Some(status_updates),
-            transcription_settings: Some(settings),
-            shutdown_requested: cancel,
-            ..Self::default()
-        }
-    }
-    pub fn with_status_updates(status_updates: LatestDesktopStatus) -> Self {
-        Self {
-            status_updates: Some(status_updates),
-            ..Self::default()
-        }
-    }
+struct WatchedRemote {
+    device: String,
+    control: String,
+    audio: String,
 }
 
-#[derive(Debug)]
 struct EventWatch {
-    changes: mpsc::Receiver<AtvvChange>,
+    changes: async_channel::Receiver<BluezChange>,
+    overflowed: Arc<AtomicBool>,
     cancel: async_channel::Sender<()>,
 }
 
@@ -79,150 +87,63 @@ impl Drop for EventWatch {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum NotificationRole {
-    Control,
-    Audio,
+enum BluezChange {
+    Topology,
+    Disconnected(String),
+    GattValue {
+        path: String,
+        notification: ControlNotification,
+    },
 }
 
 impl AtvvTransport for SystemBoundaries {
     fn next_event(&mut self, deadline: Option<SystemTime>) -> io::Result<Option<AtvvEvent>> {
-        self.ensure_signal_handlers()?;
+        if self.cancellation_requested() {
+            return Ok(Some(AtvvEvent::Stopped));
+        }
         let mut attachment = std::mem::take(&mut self.attachment);
         let result = attachment
             .next_event(self, deadline)
             .map_err(io::Error::other);
-        self.attachment = attachment;
-        result
-    }
-
-    fn read_battery_percentage(&mut self, address: &str) -> io::Result<Option<BatteryPercentage>> {
-        let objects = self.bluez_managed_objects()?;
-        for interfaces in objects.into_values() {
-            let Some(device) = interfaces.get("org.bluez.Device1") else {
-                continue;
-            };
-            if string_property(device, "Address").as_deref() != Some(address)
-                || bool_property(device, "Connected") != Some(true)
-            {
-                continue;
-            }
-            return Ok(interfaces
-                .get("org.bluez.Battery1")
-                .and_then(|battery| u8_property(battery, "Percentage"))
-                .and_then(BatteryPercentage::new));
+        if self.cancellation_requested() {
+            return Ok(Some(AtvvEvent::Stopped));
         }
-        Ok(None)
+        match &result {
+            Err(_) => {
+                self.event_watch = None;
+                self.watched_remote = None;
+                self.bluez = None;
+            }
+            Ok(event) => {
+                if matches!(event, Some(AtvvEvent::WaitingForRemote))
+                    && self.watched_remote.take().is_some()
+                {
+                    self.event_watch = None;
+                    self.bluez = None;
+                }
+                self.attachment = attachment;
+            }
+        }
+        result
     }
 }
 
 impl AtvvGatt for SystemBoundaries {
     fn snapshot(&mut self) -> io::Result<BluezSnapshot> {
+        self.ensure_event_watch()?;
         self.managed_objects()
     }
 
-    fn watch_connection(&mut self, device_path: &str) -> io::Result<()> {
-        self.event_watch = None;
-        let connection = self.bluez_connection()?.inner().clone();
-        let device_path = device_path.to_owned();
-        let notification_roles = self.notification_roles.clone();
-        let (changes_tx, changes_rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
-        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
-        thread::spawn(move || {
-            async_io::block_on(async move {
-                let rule = match zbus::MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .sender("org.bluez")
-                    .map(|builder| builder.build())
-                {
-                    Ok(rule) => rule,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(io::Error::other(error)));
-                        return;
-                    }
-                };
-                let mut properties =
-                    match zbus::MessageStream::for_match_rule(rule, &connection, Some(256)).await {
-                        Ok(properties) => properties,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(io::Error::other(error)));
-                            return;
-                        }
-                    };
-                if ready_tx.send(Ok(())).is_err() {
-                    return;
-                }
-                loop {
-                    let next = future::race(async { properties.next().await }, async {
-                        let _ = cancel_rx.recv().await;
-                        None
-                    })
-                    .await;
-                    let Some(Ok(message)) = next else {
-                        return;
-                    };
-                    let header = message.header();
-                    let Some(path) = header.path().map(ToString::to_string) else {
-                        continue;
-                    };
-                    let interface = header.interface().map(|name| name.as_str());
-                    let member = header.member().map(|name| name.as_str());
-                    if interface == Some("org.freedesktop.DBus.ObjectManager")
-                        && matches!(member, Some("InterfacesAdded" | "InterfacesRemoved"))
-                    {
-                        if changes_tx.send(AtvvChange::TopologyChanged).is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    if interface != Some("org.freedesktop.DBus.Properties")
-                        || member != Some("PropertiesChanged")
-                    {
-                        continue;
-                    }
-                    let Ok((_, changed, _)) = message.body().deserialize::<(
-                        String,
-                        HashMap<String, zbus::zvariant::OwnedValue>,
-                        Vec<String>,
-                    )>() else {
-                        continue;
-                    };
-                    let event = if path == device_path
-                        && (changed.contains_key("Connected")
-                            || changed.contains_key("ServicesResolved"))
-                    {
-                        Some(AtvvChange::ConnectionChanged)
-                    } else if let (Some(role), Some(value)) =
-                        (notification_roles.get(&path), changed.get("Value"))
-                    {
-                        let Ok(value) = value.try_clone().and_then(Vec::<u8>::try_from) else {
-                            continue;
-                        };
-                        Some(match role {
-                            NotificationRole::Control => {
-                                AtvvChange::ControlNotification(ControlNotification {
-                                    received_at: SystemTime::now(),
-                                    payload: value,
-                                })
-                            }
-                            NotificationRole::Audio => AtvvChange::AudioNotification(value),
-                        })
-                    } else {
-                        None
-                    };
-                    if event.is_some_and(|event| changes_tx.send(event).is_err()) {
-                        return;
-                    }
-                }
-            });
-        });
-        ready_rx
-            .recv()
-            .map_err(|_| io::Error::other("ATVV connection monitor stopped during setup"))??;
-        self.event_watch = Some(EventWatch {
-            changes: changes_rx,
-            cancel: cancel_tx,
+    fn watch_connection(
+        &mut self,
+        device_path: &str,
+        control_path: &str,
+        audio_path: &str,
+    ) -> io::Result<()> {
+        self.watched_remote = Some(WatchedRemote {
+            device: device_path.into(),
+            control: control_path.into(),
+            audio: audio_path.into(),
         });
         Ok(())
     }
@@ -239,97 +160,164 @@ impl AtvvGatt for SystemBoundaries {
         let connection = self.bluez_connection()?.inner().clone();
         let tx_path = tx_path.to_owned();
         let control_path = control_path.to_owned();
-        async_io::block_on(async move {
-            let tx = async_characteristic_proxy(&connection, &tx_path).await?;
-            let control = async_characteristic_proxy(&connection, &control_path).await?;
-            let mut value_changes = control.receive_property_changed::<Vec<u8>>("Value").await;
-            let options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-            tx.call::<_, _, ()>("WriteValue", &(get_caps_request().to_vec(), options))
-                .await
-                .map_err(io::Error::other)?;
+        async_io::block_on(future::race(
+            async move {
+                let tx = async_characteristic_proxy(&connection, &tx_path).await?;
+                let control = async_characteristic_proxy(&connection, &control_path).await?;
+                let mut value_changes = control.receive_property_changed::<Vec<u8>>("Value").await;
+                let options: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+                tx.call::<_, _, ()>("WriteValue", &(get_caps_request().to_vec(), options))
+                    .await
+                    .map_err(io::Error::other)?;
 
-            future::race(
-                async {
-                    while let Some(change) = value_changes.next().await {
-                        let value = change.get().await.map_err(io::Error::other)?;
-                        if value.first() == Some(&0x0B) {
-                            return Ok(value);
+                future::race(
+                    async {
+                        while let Some(change) = value_changes.next().await {
+                            let value = change.get().await.map_err(io::Error::other)?;
+                            if value.first() == Some(&0x0B) {
+                                return Ok(value);
+                            }
                         }
-                    }
-                    Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "ATVV control notifications ended",
-                    ))
-                },
-                async {
-                    async_io::Timer::after(Duration::from_secs(5)).await;
-                    Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "ATVV capability response timed out",
-                    ))
-                },
-            )
-            .await
-        })
+                        Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "ATVV control notifications ended",
+                        ))
+                    },
+                    async {
+                        async_io::Timer::after(Duration::from_secs(5)).await;
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "ATVV capability response timed out",
+                        ))
+                    },
+                )
+                .await
+            },
+            async {
+                let _ = self.shutdown_signal.recv().await;
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "ATVV capability exchange cancelled",
+                ))
+            },
+        ))
     }
 
     fn wait_for_change_until(
         &mut self,
         deadline: Option<SystemTime>,
     ) -> io::Result<Option<AtvvChange>> {
-        if self.shutdown_requested.load(Ordering::Relaxed) {
-            return Ok(Some(AtvvChange::Stopped));
-        }
-        let timeout = deadline
-            .map(|deadline| {
-                deadline
-                    .duration_since(SystemTime::now())
-                    .unwrap_or(Duration::ZERO)
-            })
-            .unwrap_or(Duration::MAX);
-        let poll_interval = timeout.min(Duration::from_millis(250));
-        let Some(watch) = self.event_watch.as_ref() else {
-            thread::sleep(poll_interval);
-            return Ok(self.poll_result(deadline));
-        };
-        match watch.changes.recv_timeout(poll_interval) {
-            Ok(change) => Ok(Some(change)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(self.poll_result(deadline)),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "ATVV connection monitor stopped",
-            )),
-        }
+        self.ensure_event_watch()?;
+        let watch = self
+            .event_watch
+            .as_ref()
+            .expect("BlueZ monitor initialized");
+        async_io::block_on(async {
+            loop {
+                if self.cancellation_requested() {
+                    return Ok(Some(AtvvChange::Stopped));
+                }
+                let change = future::race(async { Some(watch.changes.recv().await) }, async {
+                    self.wait_for_deadline_or_shutdown(deadline).await;
+                    None
+                })
+                .await;
+                if self.cancellation_requested() {
+                    return Ok(Some(AtvvChange::Stopped));
+                }
+                if watch.overflowed.load(Ordering::Acquire) {
+                    return Err(io::Error::other("BlueZ event queue overflowed"));
+                }
+                let Some(change) = change else {
+                    return Ok(None);
+                };
+                let change = change.map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "BlueZ event monitor stopped")
+                })?;
+                match change {
+                    BluezChange::Topology => return Ok(Some(AtvvChange::TopologyChanged)),
+                    BluezChange::Disconnected(device) => {
+                        return if self
+                            .watched_remote
+                            .as_ref()
+                            .is_some_and(|remote| remote.device == device)
+                        {
+                            Ok(Some(AtvvChange::ConnectionChanged))
+                        } else {
+                            Ok(Some(AtvvChange::TopologyChanged))
+                        };
+                    }
+                    BluezChange::GattValue { path, notification } => {
+                        if let Some(remote) = &self.watched_remote {
+                            if path == remote.control {
+                                return Ok(Some(AtvvChange::ControlNotification(notification)));
+                            }
+                            if path == remote.audio {
+                                return Ok(Some(AtvvChange::AudioNotification(
+                                    notification.payload,
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 }
 
 impl SystemBoundaries {
-    fn poll_result(&self, deadline: Option<SystemTime>) -> Option<AtvvChange> {
-        if self.shutdown_requested.load(Ordering::Relaxed) {
-            Some(AtvvChange::Stopped)
-        } else {
-            deadline
-                .is_none_or(|deadline| SystemTime::now() < deadline)
-                .then_some(AtvvChange::TopologyChanged)
-        }
-    }
-
-    fn ensure_signal_handlers(&mut self) -> io::Result<()> {
-        if self.signal_handlers_installed {
+    fn ensure_event_watch(&mut self) -> io::Result<()> {
+        if self.event_watch.is_some() {
             return Ok(());
         }
-        signal_hook::flag::register(
-            signal_hook::consts::signal::SIGINT,
-            self.shutdown_requested.clone(),
-        )
-        .map_err(io::Error::other)?;
-        signal_hook::flag::register(
-            signal_hook::consts::signal::SIGTERM,
-            self.shutdown_requested.clone(),
-        )
-        .map_err(io::Error::other)?;
-        self.signal_handlers_installed = true;
+        let connection = self.bluez_connection()?.inner().clone();
+        let (changes_tx, changes_rx) = async_channel::bounded(MAX_PENDING_CHANGES);
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let monitor_overflowed = overflowed.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
+        thread::Builder::new()
+            .name("bluez-events".into())
+            .spawn(move || {
+                let result = async_io::block_on(watch_bluez(
+                    connection,
+                    changes_tx,
+                    &monitor_overflowed,
+                    &ready_tx,
+                    cancel_rx,
+                ));
+                if let Err(error) = result {
+                    let _ = ready_tx.send(Err(error));
+                }
+            })?;
+        ready_rx
+            .recv()
+            .map_err(|_| io::Error::other("BlueZ monitor stopped during setup"))??;
+        self.event_watch = Some(EventWatch {
+            changes: changes_rx,
+            overflowed,
+            cancel: cancel_tx,
+        });
         Ok(())
+    }
+
+    async fn wait_for_deadline_or_shutdown(&self, deadline: Option<SystemTime>) {
+        future::race(
+            async {
+                if let Some(deadline) = deadline {
+                    let delay = deadline
+                        .duration_since(SystemTime::now())
+                        .unwrap_or_default();
+                    async_io::Timer::after(delay).await;
+                } else {
+                    future::pending::<()>().await;
+                }
+            },
+            async {
+                let _ = self.shutdown_signal.recv().await;
+            },
+        )
+        .await;
     }
 
     fn bluez_connection(&mut self) -> io::Result<zbus::blocking::Connection> {
@@ -349,6 +337,120 @@ impl SystemBoundaries {
             .build()
             .map_err(io::Error::other)?;
         proxy.get_managed_objects().map_err(io::Error::other)
+    }
+}
+
+async fn watch_bluez(
+    connection: zbus::Connection,
+    changes: async_channel::Sender<BluezChange>,
+    overflowed: &AtomicBool,
+    ready: &mpsc::SyncSender<io::Result<()>>,
+    cancel: async_channel::Receiver<()>,
+) -> io::Result<()> {
+    let signals = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.bluez")
+        .map_err(io::Error::other)?
+        .build();
+    let owner = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .and_then(|rule| rule.interface("org.freedesktop.DBus"))
+        .and_then(|rule| rule.member("NameOwnerChanged"))
+        .and_then(|rule| rule.arg(0, "org.bluez"))
+        .map_err(io::Error::other)?
+        .build();
+    let mut signals = zbus::MessageStream::for_match_rule(signals, &connection, Some(256))
+        .await
+        .map_err(io::Error::other)?;
+    let mut owner = zbus::MessageStream::for_match_rule(owner, &connection, None)
+        .await
+        .map_err(io::Error::other)?;
+    ready.send(Ok(())).map_err(io::Error::other)?;
+    loop {
+        let next = future::race(signals.next(), async {
+            future::race(
+                async {
+                    owner.next().await;
+                },
+                async {
+                    cancel.recv().await.ok();
+                },
+            )
+            .await;
+            None
+        })
+        .await;
+        let Some(Ok(message)) = next else {
+            return Ok(());
+        };
+        if let Some(event) = signal_change(&message) {
+            match changes.try_send(event) {
+                Ok(()) => {}
+                Err(async_channel::TrySendError::Closed(_)) => return Ok(()),
+                Err(async_channel::TrySendError::Full(_)) => {
+                    overflowed.store(true, Ordering::Release);
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn signal_change(message: &zbus::Message) -> Option<BluezChange> {
+    let header = message.header();
+    let path = header.path()?.to_string();
+    let member = header.member()?.as_str();
+    match (header.interface()?.as_str(), member) {
+        ("org.freedesktop.DBus.ObjectManager", "InterfacesAdded" | "InterfacesRemoved") => {
+            Some(BluezChange::Topology)
+        }
+        ("org.freedesktop.DBus.Properties", "PropertiesChanged") => {
+            let (interface, properties, invalidated) = message
+                .body()
+                .deserialize::<(
+                    String,
+                    HashMap<String, zbus::zvariant::OwnedValue>,
+                    Vec<String>,
+                )>()
+                .ok()?;
+            match interface.as_str() {
+                "org.bluez.Device1" => {
+                    let affects_connection = |property: &str| {
+                        properties.contains_key(property)
+                            || invalidated.iter().any(|name| name == property)
+                    };
+                    if !affects_connection("Connected") && !affects_connection("ServicesResolved") {
+                        return None;
+                    }
+                    let disconnected = ["Connected", "ServicesResolved"].into_iter().any(|name| {
+                        bool_property(&properties, name) == Some(false)
+                            || invalidated.iter().any(|invalid| invalid == name)
+                    });
+                    Some(if disconnected {
+                        BluezChange::Disconnected(path)
+                    } else {
+                        BluezChange::Topology
+                    })
+                }
+                "org.bluez.GattCharacteristic1" => {
+                    let payload = properties
+                        .get("Value")?
+                        .try_clone()
+                        .and_then(Vec::<u8>::try_from)
+                        .ok()?;
+                    Some(BluezChange::GattValue {
+                        path,
+                        notification: ControlNotification {
+                            received_at: SystemTime::now(),
+                            payload,
+                        },
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -379,7 +481,7 @@ async fn async_characteristic_proxy<'a>(
     .map_err(io::Error::other)
 }
 
-impl BluezClient for SystemBoundaries {
+impl SystemBoundaries {
     fn managed_objects(&mut self) -> io::Result<BluezSnapshot> {
         let objects = self.bluez_managed_objects()?;
         let mut snapshot = BluezSnapshot::default();
@@ -433,26 +535,6 @@ impl BluezClient for SystemBoundaries {
                 }
             }
         }
-        self.notification_roles = snapshot
-            .characteristics
-            .iter()
-            .filter_map(|characteristic| {
-                let role = if characteristic
-                    .uuid
-                    .eq_ignore_ascii_case(ATVV_CHARACTERISTIC_UUIDS[1])
-                {
-                    NotificationRole::Audio
-                } else if characteristic
-                    .uuid
-                    .eq_ignore_ascii_case(ATVV_CHARACTERISTIC_UUIDS[2])
-                {
-                    NotificationRole::Control
-                } else {
-                    return None;
-                };
-                Some((characteristic.path.clone(), role))
-            })
-            .collect();
         Ok(snapshot)
     }
 }
@@ -473,13 +555,6 @@ fn bool_property(
     bool::try_from(properties.get(name)?).ok()
 }
 
-fn u8_property(
-    properties: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-    name: &str,
-) -> Option<u8> {
-    u8::try_from(properties.get(name)?).ok()
-}
-
 fn path_property(
     properties: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
     name: &str,
@@ -489,100 +564,41 @@ fn path_property(
         .map(ToString::to_string)
 }
 
-impl ProcessExecutor for SystemBoundaries {
-    fn capture_transcription_settings(
-        &mut self,
-        configured: &crate::transcription::TranscriptionSettings,
-    ) -> crate::transcription::TranscriptionSettings {
-        self.transcription_settings
+impl TranscriptOutput for SystemBoundaries {
+    fn transcribe(&mut self, wav: &[u8]) -> Result<String, String> {
+        if self
+            .event_watch
             .as_ref()
-            .and_then(|settings| settings.read().ok().and_then(|settings| settings.clone()))
-            .unwrap_or_else(|| configured.clone())
+            .is_some_and(|watch| watch.overflowed.load(Ordering::Acquire))
+        {
+            return Err("BlueZ event queue overflowed during capture".into());
+        }
+        self.transcriber.transcribe(wav)
     }
-    fn cancellation_requested(&self) -> bool {
-        self.shutdown_requested.load(Ordering::Relaxed)
-    }
-    fn transcribe_online(
-        &mut self,
-        settings: &crate::transcription::TranscriptionSettings,
-        wav: &[u8],
-    ) -> Result<Option<String>, String> {
-        let online = self.online.get_or_insert_with(|| {
-            crate::transcription::OnlineTranscriber::new(
-                crate::transcription::SystemHttp::new(self.shutdown_requested.clone()),
-                crate::transcription_settings::SystemKeyring::new(self.shutdown_requested.clone()),
-                self.shutdown_requested.clone(),
-            )
-        });
-        online.transcribe(settings, wav)
-    }
-    fn execute(&mut self, command: &Command) -> io::Result<CommandOutput> {
+
+    fn commit_text(&mut self, text: &str) -> io::Result<()> {
         if self.cancellation_requested() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "操作已取消"));
-        }
-        let output = process::Command::new(&command.program)
-            .args(&command.args)
-            .output()?;
-        Ok(CommandOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        })
-    }
-}
-
-impl Storage for SystemBoundaries {
-    fn read_optional_config(&mut self, path: &Path) -> io::Result<Option<String>> {
-        match fs::read_to_string(path) {
-            Ok(contents) => Ok(Some(contents)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn prepare_wav_dir(&mut self, path: &Path) -> io::Result<()> {
-        fs::create_dir_all(path)?;
-        if !fs::metadata(path)?.is_dir() {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is not a directory",
+                io::ErrorKind::Interrupted,
+                "Text commit cancelled",
             ));
         }
-
-        let probe = path.join(format!(
-            ".atvv-bridge-write-probe-{}-{}",
-            process::id(),
-            UNIQUE_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(&probe)?;
-        drop(file);
-        fs::remove_file(probe)
+        let output = process::Command::new("fcitx5-commit")
+            .arg("--text")
+            .arg(text)
+            .output()
+            .map_err(|error| io::Error::other(format!("could not run fcitx5-commit: {error}")))?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "fcitx5-commit exited with {}",
+                output.status
+            )));
+        }
+        Ok(())
     }
 
-    fn create_private_wav(
-        &mut self,
-        directory: &Path,
-        contents: &[u8],
-    ) -> io::Result<std::path::PathBuf> {
-        use std::io::Write;
-
-        let mut file = tempfile::Builder::new()
-            .prefix("capture-")
-            .suffix(".wav")
-            .tempfile_in(directory)?;
-        file.write_all(contents)?;
-        file.as_file().sync_all()?;
-        file.keep()
-            .map(|(_, path)| path)
-            .map_err(|error| error.error)
-    }
-
-    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
-        fs::remove_file(path)
+    fn cancellation_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Relaxed)
     }
 }
 
@@ -592,11 +608,8 @@ impl Clock for SystemBoundaries {
     }
 
     fn wait_until(&mut self, deadline: SystemTime) -> io::Result<()> {
-        while !self.shutdown_requested.load(Ordering::Relaxed) && SystemTime::now() < deadline {
-            let remaining = deadline
-                .duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO);
-            thread::sleep(remaining.min(Duration::from_millis(250)));
+        if !self.cancellation_requested() {
+            async_io::block_on(self.wait_for_deadline_or_shutdown(Some(deadline)));
         }
         Ok(())
     }
@@ -604,22 +617,14 @@ impl Clock for SystemBoundaries {
 
 impl OperationalEvents for SystemBoundaries {
     fn emit(&mut self, event: OperationalEvent) {
-        self.status = std::mem::take(&mut self.status).transitioned_by(&event);
-        if let Some(updates) = &self.status_updates {
-            updates.publish(self.status.clone());
-        }
         match event {
             OperationalEvent::DaemonStarted {
                 at,
                 max_duration_secs,
-                wav_dir,
-                keep_wav,
             } => eprintln!(
-                "event=daemon_started at_unix_ms={} max_duration_secs={} wav_dir={:?} keep_wav={}",
+                "event=daemon_started at_unix_ms={} max_duration_secs={}",
                 unix_millis(at),
-                max_duration_secs,
-                wav_dir,
-                keep_wav
+                max_duration_secs
             ),
             OperationalEvent::WaitingForRemote { at } => {
                 eprintln!("event=waiting_for_remote at_unix_ms={}", unix_millis(at))
@@ -658,11 +663,6 @@ impl OperationalEvents for SystemBoundaries {
                 address,
                 reason
             ),
-            OperationalEvent::BatteryUpdated { at, percentage } => eprintln!(
-                "event=battery_updated at_unix_ms={} percentage={:?}",
-                unix_millis(at),
-                percentage
-            ),
             OperationalEvent::CaptureStarted { at, stream_id } => eprintln!(
                 "event=capture_started at_unix_ms={} stream_id={}",
                 unix_millis(at),
@@ -671,8 +671,8 @@ impl OperationalEvents for SystemBoundaries {
             OperationalEvent::CaptureStopped { at } => {
                 eprintln!("event=capture_stopped at_unix_ms={}", unix_millis(at))
             }
-            OperationalEvent::WavHandoffStarted { at } => eprintln!(
-                "event=wav_handoff_started at_unix_ms={} state=active",
+            OperationalEvent::TranscriptionStarted { at } => eprintln!(
+                "event=transcription_started at_unix_ms={} state=active",
                 unix_millis(at)
             ),
             OperationalEvent::CaptureCompleted {
@@ -698,39 +698,35 @@ impl OperationalEvents for SystemBoundaries {
             OperationalEvent::DecoderSynchronized { at } => {
                 eprintln!("event=decoder_synchronized at_unix_ms={}", unix_millis(at))
             }
-            OperationalEvent::WavHandoffFailed {
+            OperationalEvent::TranscriptionFailed {
                 at,
                 address,
                 duration,
                 audio_bytes,
                 stage,
                 error,
-                retained_wav,
             } => eprintln!(
-                "event=wav_handoff_failed at_unix_ms={} state=idle address={:?} duration_ms={} audio_bytes={} stage={:?} error={:?} retained_wav={:?}",
+                "event=transcription_failed at_unix_ms={} state=idle address={:?} duration_ms={} audio_bytes={} stage={:?} error={:?}",
                 unix_millis(at),
                 address,
                 duration.as_millis(),
                 audio_bytes,
                 stage,
-                error,
-                retained_wav
+                error
             ),
-            OperationalEvent::WavHandoffSucceeded {
+            OperationalEvent::TranscriptionSucceeded {
                 at,
                 address,
                 duration,
                 audio_bytes,
                 outcome,
-                retained_wav,
             } => eprintln!(
-                "event=wav_handoff_succeeded at_unix_ms={} state=idle address={:?} duration_ms={} audio_bytes={} outcome={:?} retained_wav={:?}",
+                "event=transcription_succeeded at_unix_ms={} state=idle address={:?} duration_ms={} audio_bytes={} outcome={:?}",
                 unix_millis(at),
                 address,
                 duration.as_millis(),
                 audio_bytes,
-                outcome,
-                retained_wav
+                outcome
             ),
             OperationalEvent::DaemonStopped { at } => {
                 eprintln!("event=daemon_stopped at_unix_ms={}", unix_millis(at))
@@ -747,29 +743,62 @@ fn unix_millis(time: SystemTime) -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, atomic::AtomicBool},
-        time::{Duration, SystemTime},
-    };
+    use super::*;
+    use crate::transcription::AliyunConfig;
 
-    use crate::{AtvvChange, AtvvGatt};
-
-    use super::SystemBoundaries;
+    fn watched_system(
+        overflowed: bool,
+    ) -> (
+        SystemBoundaries,
+        async_channel::Sender<BluezChange>,
+        async_channel::Sender<()>,
+    ) {
+        let (changes_tx, changes) = async_channel::bounded(1);
+        let (cancel, _) = async_channel::bounded(1);
+        let (shutdown_tx, shutdown_signal) = async_channel::bounded(1);
+        let boundaries = SystemBoundaries {
+            attachment: AttachmentMonitor::default(),
+            bluez: None,
+            event_watch: Some(EventWatch {
+                changes,
+                overflowed: Arc::new(AtomicBool::new(overflowed)),
+                cancel,
+            }),
+            watched_remote: None,
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+            shutdown_signal,
+            transcriber: AliyunTranscriber::new(AliyunConfig {
+                app_key: "app".into(),
+                access_key_id: "id".into(),
+                access_key_secret: "secret".into(),
+            }),
+        };
+        (boundaries, changes_tx, shutdown_tx)
+    }
 
     #[test]
-    fn requested_shutdown_interrupts_topology_waiting() {
-        let shutdown_requested = Arc::new(AtomicBool::new(true));
-        let mut boundaries = SystemBoundaries {
-            shutdown_requested: shutdown_requested.clone(),
-            signal_handlers_installed: true,
-            ..Default::default()
-        };
+    fn overflow_aborts_pending_capture_events() {
+        let (mut boundaries, changes, _shutdown) = watched_system(true);
+        assert!(changes.try_send(BluezChange::Topology).is_ok());
+        let error = boundaries.wait_for_change_until(None).unwrap_err();
+        assert_eq!(error.to_string(), "BlueZ event queue overflowed");
+    }
 
+    #[test]
+    fn shutdown_signal_wakes_an_idle_bluetooth_wait() {
+        let (mut boundaries, _changes, shutdown) = watched_system(false);
+        let shutdown_requested = boundaries.shutdown_requested.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            shutdown_requested.store(true, Ordering::Relaxed);
+            shutdown.try_send(()).unwrap();
+        });
+
+        let deadline = SystemTime::now() + Duration::from_secs(1);
         assert_eq!(
-            boundaries
-                .wait_for_change_until(Some(SystemTime::now() + Duration::from_secs(1)))
-                .expect("shutdown polling should remain healthy"),
+            boundaries.wait_for_change_until(Some(deadline)).unwrap(),
             Some(AtvvChange::Stopped)
         );
+        trigger.join().unwrap();
     }
 }

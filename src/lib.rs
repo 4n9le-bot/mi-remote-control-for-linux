@@ -1,29 +1,14 @@
 use std::{
-    ffi::OsStr,
     io,
-    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod button_mapping;
-pub mod button_mapping_backend;
-pub mod desktop;
-pub mod helper_protocol;
-pub mod hwdb_mapping;
+pub mod config;
 pub mod system;
 pub mod transcription;
-pub mod transcription_settings;
-
-pub use desktop::{
-    ActionableFailure, ActionableFailureKind, AtvvProfileReadiness, BatteryStatus,
-    ButtonMappingController, ButtonMappingEffect, ButtonMappingEvent, ButtonMappingPresentation,
-    ButtonMappingState, CaptureStatus, ConfigRecoveryDebounce, DesktopApplication, DesktopShell,
-    DesktopStatus, InProcessVoiceBridge, LatestDesktopStatus, RecentWavHandoff, RecoveryStatus,
-    RemoteStatus, VoiceBridge, WavHandoffActivity,
-};
 
 pub(crate) const ATVV_SERVICE_UUID: &str = "ab5e0001-5a21-4f05-bc7d-af01f617b664";
 pub(crate) const ATVV_CHARACTERISTIC_UUIDS: [&str; 3] = [
@@ -163,7 +148,12 @@ pub struct GattCharacteristic {
 
 pub trait AtvvGatt {
     fn snapshot(&mut self) -> io::Result<BluezSnapshot>;
-    fn watch_connection(&mut self, device_path: &str) -> io::Result<()>;
+    fn watch_connection(
+        &mut self,
+        device_path: &str,
+        control_path: &str,
+        audio_path: &str,
+    ) -> io::Result<()>;
     fn subscribe(&mut self, characteristic_path: &str) -> io::Result<()>;
     fn get_capabilities(&mut self, tx_path: &str, control_path: &str) -> io::Result<Vec<u8>>;
     fn wait_for_change_until(
@@ -226,8 +216,12 @@ fn attach_remote_from_snapshot(
     let Some(remote) = snapshot.online_remote() else {
         return Ok(None);
     };
-    gatt.watch_connection(&remote.device_path)
-        .map_err(AttachmentError::WatchConnection)?;
+    gatt.watch_connection(
+        &remote.device_path,
+        &remote.endpoints.control_path,
+        &remote.endpoints.audio_path,
+    )
+    .map_err(AttachmentError::WatchConnection)?;
     gatt.subscribe(&remote.endpoints.control_path)
         .map_err(AttachmentError::SubscribeControl)?;
     gatt.subscribe(&remote.endpoints.audio_path)
@@ -274,31 +268,28 @@ impl AttachmentMonitor {
     ) -> Result<Option<AtvvEvent>, AttachmentError> {
         loop {
             if let Some(ready) = self.ready_remote.as_ref() {
-                let snapshot = gatt.snapshot().map_err(AttachmentError::Inspect)?;
-                let remains_online = snapshot.online_remote().is_some_and(|remote| {
-                    remote.address == ready.address && remote.endpoints == ready.endpoints
-                });
-                if remains_online {
-                    let Some(change) = gatt
-                        .wait_for_change_until(deadline)
-                        .map_err(AttachmentError::Wait)?
-                    else {
-                        return Ok(None);
-                    };
-                    match change {
-                        AtvvChange::ConnectionChanged => {
-                            self.ready_remote = None;
-                            self.waiting_reported = true;
-                            return Ok(Some(AtvvEvent::WaitingForRemote));
+                let Some(change) = gatt
+                    .wait_for_change_until(deadline)
+                    .map_err(AttachmentError::Wait)?
+                else {
+                    return Ok(None);
+                };
+                match change {
+                    AtvvChange::ConnectionChanged => {}
+                    AtvvChange::ControlNotification(payload) => {
+                        return Ok(Some(AtvvEvent::ControlNotification(payload)));
+                    }
+                    AtvvChange::AudioNotification(payload) => {
+                        return Ok(Some(AtvvEvent::AudioNotification(payload)));
+                    }
+                    AtvvChange::Stopped => return Ok(Some(AtvvEvent::Stopped)),
+                    AtvvChange::TopologyChanged => {
+                        let snapshot = gatt.snapshot().map_err(AttachmentError::Inspect)?;
+                        if snapshot.online_remote().is_some_and(|remote| {
+                            remote.address == ready.address && remote.endpoints == ready.endpoints
+                        }) {
+                            continue;
                         }
-                        AtvvChange::ControlNotification(payload) => {
-                            return Ok(Some(AtvvEvent::ControlNotification(payload)));
-                        }
-                        AtvvChange::AudioNotification(payload) => {
-                            return Ok(Some(AtvvEvent::AudioNotification(payload)));
-                        }
-                        AtvvChange::Stopped => return Ok(Some(AtvvEvent::Stopped)),
-                        AtvvChange::TopologyChanged => continue,
                     }
                 }
                 self.ready_remote = None;
@@ -404,10 +395,6 @@ struct OnlineRemote {
     endpoints: AtvvEndpoints,
 }
 
-pub trait BluezClient {
-    fn managed_objects(&mut self) -> io::Result<BluezSnapshot>;
-}
-
 impl BluezSnapshot {
     fn atvv_endpoints(&self, device: &Device) -> Option<AtvvEndpoints> {
         self.services
@@ -452,9 +439,7 @@ impl BluezSnapshot {
     }
 }
 
-const DEFAULT_MAX_DURATION_SECS: u64 = 60;
-const DEFAULT_WAV_DIR: &str = "/tmp/atvv-bridge";
-const MAX_DURATION_SECS: u64 = 3_600;
+const MAX_DURATION_SECS: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtvvEvent {
@@ -477,60 +462,12 @@ pub enum AtvvEvent {
 
 pub trait AtvvTransport {
     fn next_event(&mut self, deadline: Option<SystemTime>) -> io::Result<Option<AtvvEvent>>;
-    fn read_battery_percentage(&mut self, address: &str) -> io::Result<Option<BatteryPercentage>>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BatteryPercentage(u8);
-
-impl BatteryPercentage {
-    pub fn new(value: u8) -> Option<Self> {
-        (value <= 100).then_some(Self(value))
-    }
-
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Command {
-    pub program: String,
-    pub args: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandOutput {
-    pub status: i32,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
-pub trait ProcessExecutor {
-    fn execute(&mut self, command: &Command) -> io::Result<CommandOutput>;
-    fn capture_transcription_settings(
-        &mut self,
-        configured: &transcription::TranscriptionSettings,
-    ) -> transcription::TranscriptionSettings {
-        configured.clone()
-    }
-    fn transcribe_online(
-        &mut self,
-        _settings: &transcription::TranscriptionSettings,
-        _wav: &[u8],
-    ) -> Result<Option<String>, String> {
-        Err("在线识别不可用".into())
-    }
-    fn cancellation_requested(&self) -> bool {
-        false
-    }
-}
-
-pub trait Storage {
-    fn read_optional_config(&mut self, path: &Path) -> io::Result<Option<String>>;
-    fn prepare_wav_dir(&mut self, path: &Path) -> io::Result<()>;
-    fn create_private_wav(&mut self, directory: &Path, contents: &[u8]) -> io::Result<PathBuf>;
-    fn remove_file(&mut self, path: &Path) -> io::Result<()>;
+pub trait TranscriptOutput {
+    fn transcribe(&mut self, wav: &[u8]) -> Result<String, String>;
+    fn commit_text(&mut self, text: &str) -> io::Result<()>;
+    fn cancellation_requested(&self) -> bool;
 }
 
 pub trait Clock {
@@ -543,8 +480,6 @@ pub enum OperationalEvent {
     DaemonStarted {
         at: SystemTime,
         max_duration_secs: u64,
-        wav_dir: PathBuf,
-        keep_wav: bool,
     },
     WaitingForRemote {
         at: SystemTime,
@@ -568,10 +503,6 @@ pub enum OperationalEvent {
         address: String,
         reason: ProfileError,
     },
-    BatteryUpdated {
-        at: SystemTime,
-        percentage: Option<BatteryPercentage>,
-    },
     CaptureStarted {
         at: SystemTime,
         stream_id: u8,
@@ -579,7 +510,7 @@ pub enum OperationalEvent {
     CaptureStopped {
         at: SystemTime,
     },
-    WavHandoffStarted {
+    TranscriptionStarted {
         at: SystemTime,
     },
     CaptureCompleted {
@@ -598,22 +529,20 @@ pub enum OperationalEvent {
     DecoderSynchronized {
         at: SystemTime,
     },
-    WavHandoffFailed {
+    TranscriptionFailed {
         at: SystemTime,
         address: String,
         duration: Duration,
         audio_bytes: usize,
         stage: IntegrationStage,
         error: String,
-        retained_wav: Option<PathBuf>,
     },
-    WavHandoffSucceeded {
+    TranscriptionSucceeded {
         at: SystemTime,
         address: String,
         duration: Duration,
         audio_bytes: usize,
-        outcome: WavHandoffOutcome,
-        retained_wav: Option<PathBuf>,
+        outcome: TranscriptionOutcome,
     },
     DaemonStopped {
         at: SystemTime,
@@ -622,21 +551,19 @@ pub enum OperationalEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrationStage {
-    WavCreation,
     Transcription,
     TextCommit,
-    WavCleanup,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WavHandoffOutcome {
+pub enum TranscriptionOutcome {
     NoSpeech,
     TextCommitted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlNotificationIssue {
-    WavHandoffBusy,
+    TranscriptionBusy,
     DuplicateStart,
     OutOfOrder,
     Unknown,
@@ -683,127 +610,11 @@ pub trait OperationalEvents {
     fn emit(&mut self, event: OperationalEvent);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigSelection {
-    DefaultPath(PathBuf),
-    Explicit(PathBuf),
-    DefaultsOnly,
-}
-
-impl ConfigSelection {
-    pub fn resolve(
-        explicit: Option<PathBuf>,
-        xdg_config_home: Option<&OsStr>,
-        home: Option<&OsStr>,
-    ) -> Self {
-        if let Some(path) = explicit {
-            return Self::Explicit(path);
-        }
-        if let Some(base) = absolute_nonempty_path(xdg_config_home) {
-            return Self::DefaultPath(base.join("atvv-bridge/config.toml"));
-        }
-        if let Some(base) = absolute_nonempty_path(home) {
-            return Self::DefaultPath(base.join(".config/atvv-bridge/config.toml"));
-        }
-        Self::DefaultsOnly
-    }
-}
-
-fn absolute_nonempty_path(value: Option<&OsStr>) -> Option<PathBuf> {
-    let path = PathBuf::from(value?);
-    (!path.as_os_str().is_empty() && path.is_absolute()).then_some(path)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Config {
-    pub max_duration_secs: u64,
-    pub wav_dir: PathBuf,
-    pub keep_wav: bool,
-    pub transcription: transcription::TranscriptionSettings,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            max_duration_secs: DEFAULT_MAX_DURATION_SECS,
-            wav_dir: DEFAULT_WAV_DIR.into(),
-            keep_wav: false,
-            transcription: Default::default(),
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ConfigFile {
-    max_duration_secs: Option<u64>,
-    wav_dir: Option<PathBuf>,
-    keep_wav: Option<bool>,
-    transcription: Option<transcription::TranscriptionSettings>,
-}
-
-#[derive(Debug, Error)]
-pub enum StartupError {
-    #[error("could not read configuration {path}: {source}")]
-    ReadConfig {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("configuration file does not exist: {0}")]
-    MissingExplicitConfig(PathBuf),
-    #[error("invalid configuration in {path}: {source}")]
-    ParseConfig {
-        path: PathBuf,
-        #[source]
-        source: toml::de::Error,
-    },
-    #[error("max_duration_secs must be between 1 and {MAX_DURATION_SECS} seconds, got {0}")]
-    InvalidMaxDuration(u64),
-    #[error("语音识别配置无效，请检查模型、资源 ID 和区域")]
-    InvalidTranscription,
-    #[error("WAV directory {path} is unusable: {source}")]
-    PrepareWavDir {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-}
-
 #[derive(Debug, Error)]
 #[error("ATVV transport failed: {0}")]
 pub struct RunError(#[source] io::Error);
 
-pub struct Application;
-
-impl Application {
-    pub fn start<'a, B>(
-        selection: ConfigSelection,
-        boundaries: &'a mut B,
-    ) -> Result<RunningApplication<'a, B>, StartupError>
-    where
-        B: AtvvTransport + ProcessExecutor + Storage + Clock + OperationalEvents,
-    {
-        let config = load_config(selection, boundaries)?;
-        boundaries
-            .prepare_wav_dir(&config.wav_dir)
-            .map_err(|source| StartupError::PrepareWavDir {
-                path: config.wav_dir.clone(),
-                source,
-            })?;
-        boundaries.emit(OperationalEvent::DaemonStarted {
-            at: boundaries.now(),
-            max_duration_secs: config.max_duration_secs,
-            wav_dir: config.wav_dir.clone(),
-            keep_wav: config.keep_wav,
-        });
-
-        Ok(RunningApplication { config, boundaries })
-    }
-}
-
-pub struct RunningApplication<'a, B> {
-    config: Config,
+pub struct Application<'a, B> {
     boundaries: &'a mut B,
 }
 
@@ -869,55 +680,51 @@ struct Capture {
     samples: Vec<i16>,
     audio_bytes: usize,
     started_at: SystemTime,
-    transcription: transcription::TranscriptionSettings,
 }
 
-struct HandoffMetadata {
-    address: String,
-    duration: Duration,
-    audio_bytes: usize,
+impl Capture {
+    fn deadline(&self) -> SystemTime {
+        self.started_at + Duration::from_secs(MAX_DURATION_SECS)
+    }
+
+    fn sample_limit(&self) -> usize {
+        self.profile.sample_rate_hz() as usize * MAX_DURATION_SECS as usize
+    }
 }
 
-impl<B> RunningApplication<'_, B>
+impl<'a, B> Application<'a, B>
 where
-    B: AtvvTransport + ProcessExecutor + Storage + Clock + OperationalEvents,
+    B: AtvvTransport + TranscriptOutput + Clock + OperationalEvents,
 {
-    pub fn config(&self) -> &Config {
-        &self.config
+    pub fn new(boundaries: &'a mut B) -> Self {
+        Self { boundaries }
     }
 
     pub fn run(mut self) -> Result<(), RunError> {
+        self.boundaries.emit(OperationalEvent::DaemonStarted {
+            at: self.boundaries.now(),
+            max_duration_secs: MAX_DURATION_SECS,
+        });
         let mut capture: Option<Capture> = None;
         let mut profile: Option<AtvvProfile> = None;
         let mut remote_address: Option<String> = None;
         let mut reject_starts_received_through: Option<SystemTime> = None;
         let mut recovery_attempt = 0;
-        let mut battery_refresh_at: Option<SystemTime> = None;
         loop {
             let now = self.boundaries.now();
-            let capture_deadline = capture.as_ref().map(|capture| {
-                capture.started_at + Duration::from_secs(self.config.max_duration_secs)
-            });
-            if capture_deadline.is_some_and(|deadline| now >= deadline) {
-                reject_starts_received_through = self.process_pending_capture(
-                    &mut capture,
-                    capture_deadline.expect("Capture has a deadline"),
-                );
+            if self.boundaries.cancellation_requested() {
+                self.boundaries
+                    .emit(OperationalEvent::DaemonStopped { at: now });
+                return Ok(());
+            }
+            let deadline = capture.as_ref().map(Capture::deadline);
+            if let Some(deadline) = deadline.filter(|deadline| now >= *deadline) {
+                reject_starts_received_through = Some(self.process_completed_capture(
+                    capture.take().expect("capture has a deadline"),
+                    deadline,
+                ));
                 continue;
             }
-            if battery_refresh_at.is_some_and(|deadline| now >= deadline) {
-                if let Some(address) = remote_address.as_deref() {
-                    self.refresh_battery(address.to_owned(), now);
-                    battery_refresh_at = Some(now + Duration::from_secs(60 * 60));
-                } else {
-                    battery_refresh_at = None;
-                }
-                continue;
-            }
-            let deadline = [capture_deadline, battery_refresh_at]
-                .into_iter()
-                .flatten()
-                .min();
             let event = match self.boundaries.next_event(deadline) {
                 Ok(Some(event)) => event,
                 Ok(None) => continue,
@@ -940,13 +747,11 @@ where
                 }
             };
             let at = self.boundaries.now();
-            let mut refresh_battery_for = None;
             let operational_event = match event {
                 AtvvEvent::WaitingForRemote => {
                     capture = None;
                     profile = None;
                     remote_address = None;
-                    battery_refresh_at = None;
                     OperationalEvent::WaitingForRemote { at }
                 }
                 AtvvEvent::RemoteConnected { address } => {
@@ -956,8 +761,6 @@ where
                     capture = None;
                     profile = None;
                     remote_address = Some(address.clone());
-                    refresh_battery_for = Some(address.clone());
-                    battery_refresh_at = Some(at + Duration::from_secs(60 * 60));
                     OperationalEvent::RemoteConnected { at, address }
                 }
                 AtvvEvent::RemoteReady {
@@ -992,7 +795,7 @@ where
                             if reject_starts_received_through
                                 .is_some_and(|cutoff| notification.received_at <= cutoff) =>
                         {
-                            Some(ControlNotificationIssue::WavHandoffBusy)
+                            Some(ControlNotificationIssue::TranscriptionBusy)
                         }
                         ControlMessage::Start { stream_id } if profile.is_some() => {
                             capture = Some(Capture {
@@ -1005,9 +808,6 @@ where
                                 samples: Vec::new(),
                                 audio_bytes: 0,
                                 started_at: notification.received_at,
-                                transcription: self
-                                    .boundaries
-                                    .capture_transcription_settings(&self.config.transcription),
                             });
                             self.boundaries
                                 .emit(OperationalEvent::CaptureStarted { at, stream_id });
@@ -1015,8 +815,8 @@ where
                         }
                         ControlMessage::Stop => {
                             if let Some(completed) = capture.take() {
-                                self.process_completed_capture(completed, at);
-                                reject_starts_received_through = Some(self.boundaries.now());
+                                reject_starts_received_through =
+                                    Some(self.process_completed_capture(completed, at));
                                 None
                             } else {
                                 Some(ControlNotificationIssue::OutOfOrder)
@@ -1062,6 +862,12 @@ where
                         } else if let Some(active) = capture.as_mut() {
                             active.audio_bytes += frame.len();
                             active.samples.extend(active.decoder.decode(&frame));
+                            if active.samples.len() >= active.sample_limit() {
+                                active.samples.truncate(active.sample_limit());
+                                let completed = capture.take().expect("capture is active");
+                                reject_starts_received_through =
+                                    Some(self.process_completed_capture(completed, at));
+                            }
                         }
                     }
                     continue;
@@ -1072,210 +878,70 @@ where
                 }
             };
             self.boundaries.emit(operational_event);
-            if let Some(address) = refresh_battery_for {
-                self.refresh_battery(address, at);
-            }
         }
     }
 
-    fn refresh_battery(&mut self, address: String, at: SystemTime) {
-        let percentage = self
-            .boundaries
-            .read_battery_percentage(&address)
-            .unwrap_or(None);
-        self.boundaries
-            .emit(OperationalEvent::BatteryUpdated { at, percentage });
-    }
-
-    fn process_pending_capture(
-        &mut self,
-        capture: &mut Option<Capture>,
-        at: SystemTime,
-    ) -> Option<SystemTime> {
-        let completed = capture.take()?;
-        self.process_completed_capture(completed, at);
-        Some(self.boundaries.now())
-    }
-
-    fn process_completed_capture(&mut self, completed: Capture, at: SystemTime) {
+    fn process_completed_capture(&mut self, completed: Capture, at: SystemTime) -> SystemTime {
         self.boundaries
             .emit(OperationalEvent::CaptureStopped { at });
         let samples = completed.samples.len();
         if samples == 0 {
-            return;
+            return self.boundaries.now();
         }
-        let metadata = HandoffMetadata {
-            address: completed.address,
-            duration: at.duration_since(completed.started_at).unwrap_or_default(),
-            audio_bytes: completed.audio_bytes,
-        };
         self.boundaries
-            .emit(OperationalEvent::WavHandoffStarted { at });
-        self.perform_wav_handoff_and_text_commit(
-            &metadata,
-            completed.profile.sample_rate_hz(),
-            &completed.samples,
-            &completed.transcription,
-        );
+            .emit(OperationalEvent::TranscriptionStarted { at });
+        let wav = pcm16_wav(completed.profile.sample_rate_hz(), &completed.samples);
+        let result = self.transcribe_and_commit(&wav);
+        let finished_at = self.boundaries.now();
+        let duration = at.duration_since(completed.started_at).unwrap_or_default();
+        let event = match result {
+            Ok(outcome) => OperationalEvent::TranscriptionSucceeded {
+                at: finished_at,
+                address: completed.address,
+                duration,
+                audio_bytes: completed.audio_bytes,
+                outcome,
+            },
+            Err((stage, error)) => OperationalEvent::TranscriptionFailed {
+                at: finished_at,
+                address: completed.address,
+                duration,
+                audio_bytes: completed.audio_bytes,
+                stage,
+                error,
+            },
+        };
+        self.boundaries.emit(event);
         self.boundaries.emit(OperationalEvent::CaptureCompleted {
             at,
             stream_id: completed.stream_id,
             samples,
         });
+        finished_at
     }
 
-    fn perform_wav_handoff_and_text_commit(
+    fn transcribe_and_commit(
         &mut self,
-        metadata: &HandoffMetadata,
-        sample_rate_hz: u32,
-        samples: &[i16],
-        settings: &transcription::TranscriptionSettings,
-    ) {
-        let wav = pcm16_wav(sample_rate_hz, samples);
-        let path = match self
+        wav: &[u8],
+    ) -> Result<TranscriptionOutcome, (IntegrationStage, String)> {
+        let transcript = self
             .boundaries
-            .create_private_wav(&self.config.wav_dir, &wav)
-        {
-            Ok(path) => path,
-            Err(error) => {
-                self.emit_handoff_failure(
-                    metadata,
-                    IntegrationStage::WavCreation,
-                    format!("could not create private WAV: {error}"),
-                    None,
-                );
-                return;
-            }
-        };
-        let transcript = if settings.provider != transcription::Provider::Voxtype {
-            match self.boundaries.transcribe_online(settings, &wav) {
-                Ok(text) => text,
-                Err(error) => {
-                    self.emit_handoff_failure(
-                        metadata,
-                        IntegrationStage::Transcription,
-                        error,
-                        Some(path),
-                    );
-                    return;
-                }
-            }
-        } else {
-            let transcription = Command {
-                program: "voxtype".into(),
-                args: vec!["transcribe".into(), path.display().to_string()],
-            };
-            let output = match self.boundaries.execute(&transcription) {
-                Ok(output) => output,
-                Err(error) => {
-                    self.emit_handoff_failure(
-                        metadata,
-                        IntegrationStage::Transcription,
-                        format!("could not run voxtype: {error}"),
-                        Some(path),
-                    );
-                    return;
-                }
-            };
-            if output.status != 0 {
-                self.emit_handoff_failure(
-                    metadata,
-                    IntegrationStage::Transcription,
-                    format!("voxtype exited with status {}", output.status),
-                    Some(path),
-                );
-                return;
-            }
-            let stdout = match String::from_utf8(output.stdout) {
-                Ok(stdout) => stdout,
-                Err(_) => {
-                    self.emit_handoff_failure(
-                        metadata,
-                        IntegrationStage::Transcription,
-                        "voxtype produced non-UTF-8 output".into(),
-                        Some(path),
-                    );
-                    return;
-                }
-            };
-            voxtype_transcript(&stdout).map(str::to_owned)
-        };
+            .transcribe(wav)
+            .map_err(|error| (IntegrationStage::Transcription, error))?;
         if self.boundaries.cancellation_requested() {
-            self.emit_handoff_failure(
-                metadata,
+            return Err((
                 IntegrationStage::Transcription,
-                "识别已取消，WAV 已保留".into(),
-                Some(path),
-            );
-            return;
+                "Transcription cancelled".into(),
+            ));
         }
-        let outcome = if let Some(transcript) = transcript {
-            let commit = Command {
-                program: "fcitx5-commit".into(),
-                args: vec!["--text".into(), transcript],
-            };
-            let output = match self.boundaries.execute(&commit) {
-                Ok(output) => output,
-                Err(error) => {
-                    self.emit_handoff_failure(
-                        metadata,
-                        IntegrationStage::TextCommit,
-                        format!("could not run fcitx5-commit: {error}"),
-                        Some(path),
-                    );
-                    return;
-                }
-            };
-            if output.status != 0 {
-                self.emit_handoff_failure(
-                    metadata,
-                    IntegrationStage::TextCommit,
-                    format!("fcitx5-commit exited with status {}", output.status),
-                    Some(path),
-                );
-                return;
-            }
-            WavHandoffOutcome::TextCommitted
-        } else {
-            WavHandoffOutcome::NoSpeech
-        };
-        if !self.config.keep_wav {
-            if let Err(error) = self.boundaries.remove_file(&path) {
-                self.emit_handoff_failure(
-                    metadata,
-                    IntegrationStage::WavCleanup,
-                    format!("could not delete successful WAV: {error}"),
-                    Some(path),
-                );
-                return;
-            }
+        let transcript = transcript.trim();
+        if transcript.is_empty() {
+            return Ok(TranscriptionOutcome::NoSpeech);
         }
-        self.boundaries.emit(OperationalEvent::WavHandoffSucceeded {
-            at: self.boundaries.now(),
-            address: metadata.address.clone(),
-            duration: metadata.duration,
-            audio_bytes: metadata.audio_bytes,
-            outcome,
-            retained_wav: self.config.keep_wav.then_some(path),
-        });
-    }
-
-    fn emit_handoff_failure(
-        &mut self,
-        metadata: &HandoffMetadata,
-        stage: IntegrationStage,
-        error: String,
-        retained_wav: Option<PathBuf>,
-    ) {
-        self.boundaries.emit(OperationalEvent::WavHandoffFailed {
-            at: self.boundaries.now(),
-            address: metadata.address.clone(),
-            duration: metadata.duration,
-            audio_bytes: metadata.audio_bytes,
-            stage,
-            error,
-            retained_wav,
-        });
+        self.boundaries
+            .commit_text(transcript)
+            .map_err(|error| (IntegrationStage::TextCommit, error.to_string()))?;
+        Ok(TranscriptionOutcome::TextCommitted)
     }
 }
 
@@ -1290,30 +956,6 @@ fn recovery_delay(attempt: usize, at: SystemTime) -> Duration {
     let seed = timestamp_seed ^ (attempt as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let jitter_millis = seed % (maximum_jitter_millis + 1);
     base + Duration::from_millis(jitter_millis)
-}
-
-fn voxtype_transcript(stdout: &str) -> Option<&str> {
-    const NO_SPEECH: &str = "No speech detected, skipping transcription.";
-
-    let output = stdout.trim();
-    if output.is_empty() || output.lines().last() == Some(NO_SPEECH) {
-        return None;
-    }
-    if let Some((wrapper, transcript)) = stdout.split_once("\n\n") {
-        let mut wrapper_lines = wrapper.trim_start().lines();
-        let is_voxtype_wrapper = wrapper_lines
-            .next()
-            .is_some_and(|line| line.starts_with("Loading audio file:"))
-            && wrapper_lines
-                .next()
-                .is_some_and(|line| line.starts_with("Audio format:"))
-            && wrapper_lines.any(|line| line.starts_with("Processing "));
-        if is_voxtype_wrapper {
-            let transcript = transcript.trim();
-            return (!transcript.is_empty()).then_some(transcript);
-        }
-    }
-    Some(output)
 }
 
 fn pcm16_wav(sample_rate_hz: u32, samples: &[i16]) -> Vec<u8> {
@@ -1335,54 +977,4 @@ fn pcm16_wav(sample_rate_hz: u32, samples: &[i16]) -> Vec<u8> {
         wav.extend_from_slice(&sample.to_le_bytes());
     }
     wav
-}
-
-pub(crate) fn load_config<B>(
-    selection: ConfigSelection,
-    storage: &mut B,
-) -> Result<Config, StartupError>
-where
-    B: Storage,
-{
-    let (path, required) = match selection {
-        ConfigSelection::DefaultPath(path) => (path, false),
-        ConfigSelection::Explicit(path) => (path, true),
-        ConfigSelection::DefaultsOnly => return Ok(Config::default()),
-    };
-    let contents =
-        storage
-            .read_optional_config(&path)
-            .map_err(|source| StartupError::ReadConfig {
-                path: path.clone(),
-                source,
-            })?;
-    let Some(contents) = contents else {
-        return if required {
-            Err(StartupError::MissingExplicitConfig(path))
-        } else {
-            Ok(Config::default())
-        };
-    };
-    let file = toml::from_str::<ConfigFile>(&contents).map_err(|mut source| {
-        source.set_input(None);
-        StartupError::ParseConfig {
-            path: path.clone(),
-            source,
-        }
-    })?;
-    let defaults = Config::default();
-    let config = Config {
-        max_duration_secs: file.max_duration_secs.unwrap_or(defaults.max_duration_secs),
-        wav_dir: file.wav_dir.unwrap_or(defaults.wav_dir),
-        keep_wav: file.keep_wav.unwrap_or(defaults.keep_wav),
-        transcription: file.transcription.unwrap_or_default(),
-    };
-    if !(1..=MAX_DURATION_SECS).contains(&config.max_duration_secs) {
-        return Err(StartupError::InvalidMaxDuration(config.max_duration_secs));
-    }
-    config
-        .transcription
-        .validate()
-        .map_err(|_| StartupError::InvalidTranscription)?;
-    Ok(config)
 }
