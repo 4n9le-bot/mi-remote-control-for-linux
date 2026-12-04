@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
 use remote_input::config;
 
@@ -16,6 +16,68 @@ fn default_configuration_is_in_the_users_home() {
         config::default_path().unwrap(),
         home.join(".config/remote-input/config.toml")
     );
+}
+
+#[test]
+fn first_start_creates_a_private_config_with_power_disabled_and_preserves_edits() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".config/remote-input/config.toml");
+    let mut start = Command::new(env!("CARGO_BIN_EXE_remote-input"));
+    start.env("HOME", home.path());
+
+    let first = start.output().unwrap();
+    assert!(!first.status.success());
+    let config = config::load(&path).unwrap();
+    assert_eq!(config.buttons["power"], "disabled");
+    assert!(config.aliyun.app_key.is_empty());
+    assert!(config.aliyun.access_key_id.is_empty());
+    assert!(config.aliyun.access_key_secret.is_empty());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let message = String::from_utf8(first.stderr).unwrap();
+    assert!(message.contains("AppKey"));
+    assert!(message.contains(path.to_str().unwrap()));
+
+    let edited = "\
+[aliyun]
+app_key = 'my-app'
+access_key_id = ''
+access_key_secret = ''
+
+[buttons]
+power = 'original'
+";
+    fs::write(&path, edited).unwrap();
+    let second = start.output().unwrap();
+    assert!(!second.status.success());
+    assert!(
+        String::from_utf8(second.stderr)
+            .unwrap()
+            .contains("AccessKey ID")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+}
+
+#[test]
+fn apply_buttons_requires_an_existing_config() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".config/remote-input/config.toml");
+    let result = Command::new(env!("CARGO_BIN_EXE_remote-input"))
+        .env("HOME", home.path())
+        .arg("apply-buttons")
+        .arg(&path)
+        .output()
+        .unwrap();
+
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains(path.to_str().unwrap())
+    );
+    assert!(!path.exists());
 }
 
 #[test]

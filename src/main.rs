@@ -6,11 +6,7 @@ const USAGE: &str = "Usage: remote-input [apply-buttons CONFIG_PATH]";
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => {
-            let config = config::load(&config::default_path()?)?;
-            config.aliyun.validate()?;
-            system::run(config)
-        }
+        [] => system::run(config::load_default()?),
         [command, path] if command == "apply-buttons" => {
             let config = config::load(&PathBuf::from(path))?;
             button_mapping::apply(&config.buttons)

@@ -9,11 +9,10 @@
 ```sh
 scripts/build-deb.sh
 sudo apt install ./target/debian/remote-input_*.deb
-install -d -m 700 ~/.config/remote-input
-install -m 600 /usr/share/doc/remote-input/config.toml ~/.config/remote-input/config.toml
+remote-input
 ```
 
-最后一条命令用于首次配置。打开 `~/.config/remote-input/config.toml`，填写阿里云上海地域智能语音交互项目的 AppKey，以及有权申请语音服务令牌的 AccessKey。配置文件包含明文凭据，请保持权限为 `600`。
+如果 `~/.config/remote-input/config.toml` 不存在，`remote-input` 会创建它。凭据为空时，程序会提示配置文件的位置并退出。填写阿里云上海地域智能语音交互项目的 AppKey，以及有权申请语音服务令牌的 AccessKey，然后再次运行 `remote-input`。文件以明文保存凭据，请保留创建时的 `600` 权限。
 
 ```toml
 [aliyun]
@@ -22,6 +21,7 @@ access_key_id = "你的 AccessKey ID"
 access_key_secret = "你的 AccessKey Secret"
 
 [buttons]
+power = "disabled"
 menu = "KEY_HOME"
 ```
 
