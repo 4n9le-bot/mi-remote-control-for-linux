@@ -12,10 +12,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Debian packaging tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes bubblewrap dpkg-dev jq systemd
       - name: Install Rust 1.85
         run: rustup toolchain install 1.85.0 --profile minimal --component rustfmt
       - name: Check formatting
@@ -24,5 +20,5 @@ jobs:
         run: cargo +1.85.0 check --all-targets --locked
       - name: Run Rust tests
         run: cargo +1.85.0 test --locked
-      - name: Verify Debian package
-        run: tests/debian-package.sh
+      - name: Build release binary
+        run: cargo +1.85.0 build --release --locked

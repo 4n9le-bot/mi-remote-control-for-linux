@@ -47,7 +47,7 @@ fn ensure_default_exists(path: &Path) -> io::Result<()> {
         .mode(0o700)
         .create(directory)?;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(include_bytes!("../packaging/config.toml"))?;
+    file.write_all(include_bytes!("default-config.toml"))?;
     file.as_file().sync_all()?;
     match file.persist_noclobber(path) {
         Ok(_) => Ok(()),
