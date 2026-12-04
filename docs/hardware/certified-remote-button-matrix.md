@@ -36,5 +36,5 @@ verified, and the same input node was proven with Confirm before Power was
 pressed. The capture used ordinary, non-grabbing `evtest`, so it retained both
 the press and release events without switching readers mid-press.
 
-Power is independently remappable as scan code `70066`. The package can safely
-map it to Disabled by default without affecting the other Physical Buttons.
+Power is independently remappable as scan code `70066`. The default hwdb rule
+disables it without affecting the other Physical Buttons.

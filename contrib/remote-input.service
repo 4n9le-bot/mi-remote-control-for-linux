@@ -3,7 +3,7 @@ Description=Bluetooth remote voice input
 PartOf=graphical-session.target
 
 [Service]
-ExecStart=/usr/bin/remote-input
+ExecStart=/usr/local/bin/remote-input
 
 [Install]
 WantedBy=graphical-session.target
